@@ -1,0 +1,23 @@
+{
+  // Local PACS, without Docker. Start it with: python scripts/run_orthanc.py
+  // Paths are relative to this file.
+  "Name": "radviewer",
+  "StorageDirectory": "orthanc-db",
+  "Plugins": [".tooling/orthanc/OrthancDicomWeb.dll"],
+
+  // Only this machine can connect. Authentication is off because of that:
+  // open this up and authentication goes back on in the same change.
+  "HttpPort": 8042,
+  "HttpBindAddresses": ["127.0.0.1"],
+  "RemoteAccessAllowed": false,
+  "AuthenticationEnabled": false,
+
+  // Nothing here uses the DICOM protocol; everything goes over HTTP.
+  "DicomServerEnabled": false,
+
+  // No CORS: the viewer's dev server proxies to Orthanc.
+  "DicomWeb": { "Enable": true, "Root": "/dicom-web/" },
+
+  "UnknownSopClassAccepted": true,
+  "StableAge": 10
+}

@@ -14,6 +14,8 @@ for the models.
   patients and why they match, open any of them.
 - **Compare with prior**: register an older scan onto the current one so they
   scroll together, then measure how a lesion changed.
+- **Lesion timeline**: mark lesions in the newest scan and follow them through
+  every earlier one: sizes, a chart, and the sum of long axes.
 - **Anomaly detection** (research): find planted liver lesions three ways and
   compare them honestly.
 
@@ -52,18 +54,19 @@ than a lesion differs from its own liver, and one noisy scan sinks the atlas.
 
 ## Run it
 
-Docker Desktop running, then:
-
-```bash
-docker compose up -d
-```
-
 ```bash
 python -m venv .venv
 ```
 
 ```bash
 ./.venv/Scripts/python.exe -m pip install -r services/ai/requirements.txt
+```
+
+PACS, in its own terminal. It says where to download Orthanc the first time
+(two files, no installer, no Docker):
+
+```bash
+./.venv/Scripts/python.exe scripts/run_orthanc.py
 ```
 
 OHIF is a pinned, gitignored checkout (v3.13.10, Node >= 24, pnpm 11):
