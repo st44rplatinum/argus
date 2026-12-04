@@ -35,7 +35,7 @@ export async function submitJob(params: {
   low?: number;
   high?: number;
   store?: boolean;
-  model?: 'threshold' | 'totalsegmentator' | 'similar' | 'register' | 'lesion_change';
+  model?: 'threshold' | 'totalsegmentator' | 'similar' | 'register' | 'lesion_change' | 'track';
   organ?: string;
   k?: number;
   phase_centred?: boolean;
@@ -43,6 +43,10 @@ export async function submitJob(params: {
   prior_series_uid?: string;
   prior_study_date?: string;
   point?: number[];
+  // track: one point per lesion in this scan, and every earlier scan
+  points?: number[][];
+  priors?: { study_uid: string; series_uid: string; date: string }[];
+  study_date?: string;
 }): Promise<Job> {
   return json(
     await fetch(`${BASE}/jobs`, {
@@ -91,6 +95,22 @@ export type LesionChange = {
   change_percent: number | null;
   warped_prior: LesionSize;
   warped_change_percent: number | null;
+};
+
+// One lesion at one date. When it isn't seen there, `reason` says why.
+export type TrackRow = {
+  date: string;
+  seen: boolean;
+  reason?: string;
+  point: number[];
+  volume_mm3?: number;
+  long_axis_mm?: number;
+  short_axis_mm?: number;
+};
+
+export type TrackResult = {
+  dates: string[];
+  lesions: { id: number; measurements: TrackRow[] }[];
 };
 
 export async function cancelJob(jobId: string): Promise<Job> {

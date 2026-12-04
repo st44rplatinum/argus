@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
-import { LesionChange, RegisterResult } from '../api';
+import { LesionChange, RegisterResult, TrackResult } from '../api';
 import useJob from '../useJob';
+import Timeline from './Timeline';
 
 type Current = {
   studyUid: string;
@@ -29,11 +30,13 @@ export default function LongitudinalPanel({ servicesManager, extensionManager, c
   const [current, setCurrent] = useState<Current | null>(null);
   const [priors, setPriors] = useState<Prior[]>([]);
   const [priorUid, setPriorUid] = useState('');
-  const [probe, setProbe] = useState<number[] | null>(null);
+  // every Probe on this scan, in the order placed: one per lesion
+  const [probes, setProbes] = useState<number[][]>([]);
   const [message, setMessage] = useState<string | null>(null);
 
   const register = useJob();
   const lesion = useJob();
+  const track = useJob();
 
   // The CT in the active viewport, or nothing.
   const readCurrent = useCallback(() => {
@@ -111,17 +114,19 @@ export default function LongitudinalPanel({ servicesManager, extensionManager, c
     };
   }, [current?.studyUid, current?.patientId, extensionManager]);
 
-  // The newest Probe on this scan is the lesion to measure.
+  // Every Probe on this scan marks a lesion; the newest is the one Measure uses.
   const readProbe = useCallback(() => {
     if (!current) {
-      setProbe(null);
+      setProbes([]);
       return;
     }
-    const probes = measurementService
-      .getMeasurements()
-      .filter(m => m.toolName === 'Probe' && m.FrameOfReferenceUID === current.frameOfReference);
-    const last = probes[probes.length - 1];
-    setProbe(last?.points?.[0] ? Array.from(last.points[0]) : null);
+    setProbes(
+      measurementService
+        .getMeasurements()
+        .filter(m => m.toolName === 'Probe' && m.FrameOfReferenceUID === current.frameOfReference)
+        .filter(m => m.points?.[0])
+        .map(m => Array.from(m.points[0]) as number[])
+    );
   }, [current, measurementService]);
 
   useEffect(() => {
@@ -134,6 +139,7 @@ export default function LongitudinalPanel({ servicesManager, extensionManager, c
   }, [readProbe, measurementService]);
 
   const prior = priors.find(p => p.studyUid === priorUid);
+  const probe = probes.length ? probes[probes.length - 1] : null;
 
   const base = () => ({
     study_uid: current.studyUid,
@@ -199,6 +205,18 @@ export default function LongitudinalPanel({ servicesManager, extensionManager, c
     }
   };
   const change = lesion.job?.status === 'done' ? (lesion.job.result as LesionChange) : null;
+  const timeline = track.job?.status === 'done' ? (track.job.result as TrackResult) : null;
+
+  // every marked lesion, through every earlier scan
+  const trackAll = () =>
+    track.submit({
+      study_uid: current.studyUid,
+      series_uid: current.seriesUid,
+      study_date: current.studyDate,
+      model: 'track',
+      points: probes,
+      priors: priors.map(p => ({ study_uid: p.studyUid, series_uid: p.seriesUid, date: p.date })),
+    });
 
   if (!current) {
     return <p className="text-muted-foreground p-3 text-xs">Select a CT series.</p>;
@@ -316,6 +334,28 @@ export default function LongitudinalPanel({ servicesManager, extensionManager, c
             {percent(change.warped_change_percent)}.
           </p>
         ) : null}
+      </div>
+
+      <div className="border-border mt-4 border-t pt-3">
+        <p className="font-medium">Track all lesions</p>
+        <p className="text-muted-foreground mt-1">
+          {probes.length
+            ? `${probes.length} lesion${probes.length > 1 ? 's' : ''} marked, numbered in the order placed.`
+            : 'Drop a Probe on each lesion to follow it through every earlier scan.'}
+        </p>
+
+        <button
+          className="bg-primary text-primary-foreground mt-2 w-full rounded px-3 py-2 font-medium disabled:opacity-50"
+          onClick={trackAll}
+          disabled={!probes.length || !priors.length || track.running}
+        >
+          {track.running
+            ? `Tracking… ${track.job?.stage ?? ''}`
+            : `Track through ${priors.length} earlier scan${priors.length === 1 ? '' : 's'}`}
+        </button>
+
+        {track.error ? <p className="mt-2 break-words text-red-500">{track.error}</p> : null}
+        {timeline ? <Timeline result={timeline} /> : null}
       </div>
 
       {message ? <p className="mt-3 break-words text-red-500">{message}</p> : null}

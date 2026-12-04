@@ -26,6 +26,8 @@ function describe(model: string | undefined, job: Job) {
       return `register prior${r?.seconds != null ? ` · ${Math.round(r.seconds)} s` : ''}`;
     case 'lesion_change':
       return `lesion change${r?.change_percent != null ? ` · ${r.change_percent > 0 ? '+' : ''}${Math.round(r.change_percent)}%` : ''}`;
+    case 'track':
+      return `track · ${r?.lesions ? `${r.lesions.length} lesions over ${r.dates.length} scans` : 'lesions'}`;
     case 'totalsegmentator':
       return `TotalSegmentator${r?.structures ? ` · ${r.structures.length} structures` : ''}`;
     default:
