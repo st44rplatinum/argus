@@ -30,8 +30,8 @@
           "id": "growing",
           "radius_mm": 6.0,
           "volume_ml": 0.861,
-          "long_axis_mm": 13.5,
-          "short_axis_mm": 10.5,
+          "long_axis_mm": 12.32,
+          "short_axis_mm": 12.32,
           "centre": [
             13.419242144082773,
             -216.81849811674311,
@@ -85,8 +85,8 @@
           "id": "stable",
           "radius_mm": 7.0,
           "volume_ml": 1.431,
-          "long_axis_mm": 15.65,
-          "short_axis_mm": 13.58,
+          "long_axis_mm": 14.92,
+          "short_axis_mm": 14.92,
           "centre": [
             -40.37688936253744,
             -167.94195094391873,
@@ -140,8 +140,8 @@
           "id": "shrinking",
           "radius_mm": 6.0,
           "volume_ml": 0.877,
-          "long_axis_mm": 15.08,
-          "short_axis_mm": 11.11,
+          "long_axis_mm": 12.92,
+          "short_axis_mm": 11.54,
           "centre": [
             -77.51950319258702,
             -116.0585290940101,
@@ -183,8 +183,8 @@
           "id": "shrinking",
           "radius_mm": 5.0,
           "volume_ml": 0.54,
-          "long_axis_mm": 11.56,
-          "short_axis_mm": 9.55,
+          "long_axis_mm": 10.25,
+          "short_axis_mm": 9.47,
           "centre": [
             -95.97100788009982,
             -97.79852548640092,

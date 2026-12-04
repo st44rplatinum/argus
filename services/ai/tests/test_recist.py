@@ -45,3 +45,22 @@ def test_the_widest_slice_is_chosen():
 
 def test_nothing_to_measure():
     assert axial_axes(np.zeros((5, 5, 5), bool), (1, 1, 1))["long_mm"] == 0.0
+
+def test_a_distant_stray_pixel_does_not_change_sphere_axes():
+    mask = ellipsoid((10, 10, 10))
+    z = 20
+    mask[z, 5, 5] = True
+
+    original_volume = mask.sum()
+    axes = axial_axes(mask, (1, 1, 1))
+    # the stray pixel must not affect either axis
+    assert axes["long_mm"] == pytest.approx(20, abs=1.0)
+    assert axes["short_mm"] == pytest.approx(20, abs=1.0)
+    # the original segmentation must remain untouched
+    assert mask.sum() == original_volume
+
+def test_a_thin_tail_does_not_stretch_the_long_axis():
+    # a vessel the lesion leaked into, two pixels wide, on the widest slice
+    mask = ellipsoid((10, 10, 10))
+    mask[20, 40:42, 50:65] = True
+    assert axial_axes(mask, (1, 1, 1))["long_mm"] == pytest.approx(21, abs=1.0)

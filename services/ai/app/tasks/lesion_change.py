@@ -4,6 +4,7 @@ from .registration import REGISTRATIONS
 
 
 SNAP_MM = 4.0
+SMOOTH_MM = 1.0
 
 
 def _snap(roi, seed, direction=0.0):
@@ -65,6 +66,9 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
     upper = np.minimum(index + radius + 1, size)
 
     roi = sitk.RegionOfInterest(image, [int(v) for v in upper - lower], [int(v) for v in lower])
+    # in a grainy scan the raw seed voxel can miss its own threshold, and the
+    # lesion comes back empty
+    roi = sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), SMOOTH_MM)
     seed = _snap(roi, tuple(int(v) for v in index - lower), float(np.sign(like)) if like else 0.0)
     values = sitk.GetArrayFromImage(roi)
 
@@ -93,6 +97,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
 
     # sitk arrays are [z, y, x]
     mask = sitk.GetArrayFromImage(grown) > 0
+    if not mask.any():
+        raise NotSeen("too faint against the noise to measure here")
     axes = axial_axes(mask, spacing[::-1])
 
     return {

@@ -38,7 +38,7 @@ mask it still finds itself first, at 0.96-0.99 against ~0.91 for the next.
 | no registration | 20.1 mm |
 | rigid | 1.19 mm |
 | rigid + B-spline | **1.05 mm** |
-| lesion change measured | **+151 to +155%** (true +152%) |
+| lesion change measured | **+148%** (true +152%) |
 
 **Anomaly detection**, liver, 13 test scans with 13 planted lesions, tuned for
 about 1 false alarm per scan:
@@ -100,6 +100,8 @@ Tests:
 ## Known gaps
 
 - Follow-ups and anomaly lesions are synthetic; no real longitudinal pairs yet.
+- Lesion size is reliable when the lesion stands out from the noise; faint ones
+  can leak into the liver and read too big.
 - Anomaly detection covers the liver, portal venous phase only.
 - Everything runs on CPU here; TotalSegmentator takes ~2 minutes a scan.
 - Interactive segmentation waits on a GPU with ~10 GB.

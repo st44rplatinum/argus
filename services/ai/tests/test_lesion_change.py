@@ -73,3 +73,12 @@ def test_tracking_refuses_what_is_not_the_lesion(point, why):
 
     with pytest.raises(NotSeen):
         measure_lesion(scene(), point, like=-40.0)
+
+
+def test_a_grainy_scan_does_not_measure_as_empty():
+    # noise half the contrast: raw voxels missed their own threshold here
+    image, truth = liver_with_lesion(0.0)
+    noise = np.random.default_rng(0).normal(0, 20, sitk.GetArrayFromImage(image).shape).astype(np.float32)
+    grainy = sitk.GetImageFromArray(sitk.GetArrayFromImage(image) + noise)
+    for seed in ((20.0, 20.0, 20.0), (22.0, 19.0, 20.0), (18.0, 21.0, 22.0)):
+        assert measure_lesion(grainy, seed)["volume_mm3"] == pytest.approx(truth, rel=0.3)
