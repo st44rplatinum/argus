@@ -1,0 +1,975 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod service;
+mod space;
+mod timeline;
+mod volume;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+
+use slint::winit_030::WinitWindowAccessor;
+use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
+
+use service::Scan;
+use timeline::{Measurement, Outline, Track, change};
+use volume::{Volume, Window};
+
+slint::include_modules!();
+
+// one colour per lesion
+const COLOURS: [[u8; 3]; 6] = [
+    [0x60, 0xa5, 0xfa],
+    [0xf5, 0x9e, 0x0b],
+    [0x34, 0xd3, 0x99],
+    [0xf4, 0x72, 0xb6],
+    [0xa7, 0x8b, 0xfa],
+    [0xf8, 0x71, 0x71],
+];
+
+fn colour(lesion: usize) -> [u8; 3] {
+    COLOURS[lesion % COLOURS.len()]
+}
+
+fn ui_colour(c: [u8; 3]) -> Color {
+    Color::from_rgb_u8(c[0], c[1], c[2])
+}
+
+/// A tracked measurement opened on its own scan, unaligned, as it was measured.
+struct Check {
+    lesion: usize,
+    row: usize,
+    series_uid: String,
+    slice: Option<usize>,
+}
+
+/// What is on screen now.
+struct View {
+    scans: Vec<Scan>,
+    /// the open patient's scans, newest first: [0] is the current one
+    patient: Vec<Scan>,
+    compare: Option<usize>,
+    current: Option<Volume>,
+    /// the prior, aligned onto the current scan's grid
+    prior: Option<Volume>,
+    slice: usize,
+    window: Window,
+    marking: bool,
+    /// marked lesions, mm in the current scan
+    lesions: Vec<[f64; 3]>,
+    track: Option<Track>,
+    /// what a running track job is doing
+    tracking: Option<String>,
+    /// bumped whenever the lesions change, so an old result is dropped
+    generation: u64,
+    check: Option<Check>,
+    /// earlier scans as stored, for Check
+    natives: HashMap<String, Volume>,
+}
+
+/// What a loading thread sends back. Each carries what it was for, so an
+/// answer that arrives after the doctor moved on is dropped.
+enum Loaded {
+    Scans(anyhow::Result<Vec<Scan>>),
+    Current(String, anyhow::Result<Volume>),
+    PriorStage(String, String),
+    Prior(String, anyhow::Result<Volume>),
+    TrackStage(u64, String),
+    Track(u64, anyhow::Result<Track>),
+    Native(String, anyhow::Result<Volume>),
+}
+
+pub fn pretty_date(d: &str) -> String {
+    if d.len() == 8 && d.is_ascii() { format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]) } else { d.to_string() }
+}
+
+fn image(rgba: &[u8], volume: &Volume) -> Image {
+    let [_, rows, columns] = volume.geometry.shape;
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, columns as u32, rows as u32))
+}
+
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Draw what grew, and its long axis, straight onto the slice's pixels.
+fn paint(rgba: &mut [u8], volume: &Volume, outline: &Outline, slice: usize, c: [u8; 3]) {
+    if outline.slice != slice {
+        return;
+    }
+    let [_, rows, columns] = volume.geometry.shape;
+    let mut put = |row: f64, column: f64, c: [u8; 3]| {
+        let (row, column) = volume.geometry.flip(row, column);
+        let (row, column) = (row.round(), column.round());
+        if row >= 0.0 && column >= 0.0 && (row as usize) < rows && (column as usize) < columns {
+            let i = (row as usize * columns + column as usize) * 4;
+            rgba[i..i + 3].copy_from_slice(&c);
+        }
+    };
+    for [row, column] in &outline.edge {
+        put(*row as f64, *column as f64, c);
+    }
+    if let [a, b] = outline.long_axis[..] {
+        let (a, b) = ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64]);
+        let steps = (b[0] - a[0]).abs().max((b[1] - a[1]).abs()).max(1.0);
+        for s in 0..=steps as usize {
+            let t = s as f64 / steps;
+            put(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, [255, 255, 255]);
+        }
+    }
+}
+
+/// Numbered dots for lesions near this slice.
+fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize) -> ModelRc<Marker> {
+    let items = points
+        .iter()
+        .filter_map(|(i, point)| {
+            let [z, row, column] = volume.geometry.to_voxel(*point);
+            let away = (z - slice as f64).abs();
+            if away > 6.0 {
+                return None;
+            }
+            let (row, column) = volume.geometry.flip(row, column);
+            Some(Marker {
+                x: (column + 0.5) as f32,
+                y: (row + 0.5) as f32,
+                label: (i + 1).to_string().into(),
+                colour: ui_colour(colour(*i)),
+                near: away <= 1.0,
+            })
+        })
+        .collect();
+    model(items)
+}
+
+fn slice_text(slice: usize, slices: usize) -> String {
+    // stored feet first, counted from the head
+    format!("Slice {} / {slices}", slices - slice)
+}
+
+fn show(ui: &AppWindow, view: &View) {
+    let Some(current) = &view.current else { return };
+    let [slices, rows, columns] = current.geometry.shape;
+    let current_date = &view.patient[0].study_date;
+
+    let mut rgba = current.render(view.slice, view.window);
+    if let Some(track) = &view.track {
+        for (i, lesion) in track.lesions.iter().enumerate() {
+            if let Some(outline) = lesion.at(current_date).and_then(|m| m.outline.as_ref()) {
+                paint(&mut rgba, current, outline, view.slice, colour(i));
+            }
+        }
+    }
+    let points: Vec<(usize, [f64; 3])> = view.lesions.iter().copied().enumerate().collect();
+    ui.set_slice(image(&rgba, current));
+    ui.set_image_width(columns as i32);
+    ui.set_image_height(rows as i32);
+    ui.set_markers(markers(current, &points, view.slice));
+    ui.set_slice_text(slice_text(view.slice, slices).into());
+    ui.set_window_text(format!("W {:.0}  L {:.0}", view.window.width, view.window.center).into());
+
+    match &view.check {
+        Some(check) => {
+            let (Some(native), Some(slice)) = (view.natives.get(&check.series_uid), check.slice) else { return };
+            let Some(m) = view.track.as_ref().map(|t| &t.lesions[check.lesion].measurements[check.row]) else { return };
+            let mut rgba = native.render(slice, view.window);
+            if let Some(outline) = &m.outline {
+                paint(&mut rgba, native, outline, slice, colour(check.lesion));
+            }
+            let [slices, rows, columns] = native.geometry.shape;
+            let point: Vec<(usize, [f64; 3])> = m.point.map(|p| (check.lesion, p)).into_iter().collect();
+            ui.set_prior_slice(image(&rgba, native));
+            ui.set_prior_width(columns as i32);
+            ui.set_prior_height(rows as i32);
+            ui.set_prior_markers(markers(native, &point, slice));
+            ui.set_prior_slice_text(slice_text(slice, slices).into());
+        }
+        None => {
+            // the aligned copy is built on the current scan's grid, so the
+            // same slice number and the same points apply
+            if let Some(prior) = view.prior.as_ref().filter(|p| p.geometry.shape == current.geometry.shape) {
+                ui.set_prior_slice(image(&prior.render(view.slice, view.window), prior));
+                ui.set_prior_width(columns as i32);
+                ui.set_prior_height(rows as i32);
+                ui.set_prior_markers(markers(current, &points, view.slice));
+                ui.set_prior_slice_text(slice_text(view.slice, slices).into());
+            }
+        }
+    }
+}
+
+/// Days since 1970 for a YYYYMMDD date (Howard Hinnant's days_from_civil).
+fn days(date: &str) -> f64 {
+    let n = |a: usize, b: usize| date.get(a..b).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+    let (y, m, d) = (n(0, 4), n(4, 6), n(6, 8));
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) as f64
+}
+
+/// The right-hand panel and the Track button.
+fn panel(ui: &AppWindow, view: &View) {
+    let marked = view.lesions.len();
+    let priors = view.patient.len().saturating_sub(1);
+    ui.set_lesion_count(marked as i32);
+    ui.set_can_track(marked > 0 && priors > 0 && view.tracking.is_none() && view.current.is_some());
+    ui.set_track_label(
+        match &view.tracking {
+            Some(stage) => format!("Tracking… {stage}"),
+            None if priors == 0 => "No earlier scans".into(),
+            None => format!("Track {} through {}", plural(marked, "lesion"), plural(priors, "earlier scan")),
+        }
+        .into(),
+    );
+
+    let Some(track) = &view.track else {
+        ui.set_hint(
+            if marked == 0 {
+                "Turn on Mark lesion, then click each lesion on the current scan.".to_string()
+            } else {
+                format!("{} marked. Track measures each one in every earlier scan.", plural(marked, "lesion"))
+            }
+            .into(),
+        );
+        let cards = (0..marked)
+            .map(|i| LesionCard {
+                title: format!("Lesion {}", i + 1).into(),
+                colour: ui_colour(colour(i)),
+                latest: "".into(),
+                change: "".into(),
+                rows: model(vec![]),
+            })
+            .collect();
+        ui.set_cards(model(cards));
+        ui.set_lines(model(vec![]));
+        ui.set_dots(model(vec![]));
+        ui.set_labels(model(vec![]));
+        ui.set_sums(model(vec![]));
+        ui.set_sum_title("".into());
+        ui.set_later(model(vec![]));
+        return;
+    };
+    ui.set_hint("".into());
+
+    // chart: long axis over time, spaced by real dates
+    let (w, h, left, right, top_pad, bottom) = (316.0, 120.0, 30.0, 8.0, 8.0, 18.0);
+    let times: Vec<f64> = track.dates.iter().map(|d| days(d)).collect();
+    let t0 = times.iter().cloned().fold(f64::MAX, f64::min);
+    let t1 = times.iter().cloned().fold(f64::MIN, f64::max);
+    let x = |d: &str| if t1 <= t0 { (left + w - right) / 2.0 } else { left + (days(d) - t0) / (t1 - t0) * (w - left - right) };
+    let biggest = track.lesions.iter().flat_map(|l| l.measurements.iter().filter(|m| m.seen).map(|m| m.long_axis_mm));
+    let top = (biggest.fold(10.0, f64::max) * 1.15 / 10.0).ceil() * 10.0;
+    let y = |mm: f64| top_pad + (1.0 - mm / top) * (h - top_pad - bottom);
+
+    let mut lines = vec![];
+    let mut dots = vec![];
+    for (i, lesion) in track.lesions.iter().enumerate() {
+        let seen: Vec<&Measurement> = lesion.measurements.iter().filter(|m| m.seen).collect();
+        let commands: Vec<String> = seen
+            .iter()
+            .enumerate()
+            .map(|(k, m)| format!("{} {:.1} {:.1}", if k == 0 { "M" } else { "L" }, x(&m.date), y(m.long_axis_mm)))
+            .collect();
+        if seen.len() > 1 {
+            lines.push(ChartLine { colour: ui_colour(colour(i)), commands: commands.join(" ").into() });
+        }
+        for m in seen {
+            dots.push(ChartDot { x: x(&m.date) as f32, y: y(m.long_axis_mm) as f32, colour: ui_colour(colour(i)) });
+        }
+    }
+    // the chart shows when there is a line; a lone dot still needs one
+    if lines.is_empty() {
+        lines.push(ChartLine { colour: Color::from_argb_u8(0, 0, 0, 0), commands: "M 0 0".into() });
+    }
+    let mut labels: Vec<ChartLabel> = [0.0, top / 2.0, top]
+        .iter()
+        .map(|mm| ChartLabel { x: 15.0, y: y(*mm) as f32, text: format!("{mm:.0}").into() })
+        .collect();
+    for d in &track.dates {
+        labels.push(ChartLabel {
+            x: x(d).clamp(left + 12.0, w - 14.0) as f32,
+            y: 112.0,
+            text: format!("{}/{}", d.get(4..6).unwrap_or(""), d.get(2..4).unwrap_or("")).into(),
+        });
+    }
+    ui.set_lines(model(lines));
+    ui.set_dots(model(dots));
+    ui.set_labels(model(labels));
+
+    let cards = track
+        .lesions
+        .iter()
+        .enumerate()
+        .map(|(i, lesion)| {
+            let first = lesion.first_seen();
+            let last = lesion.measurements.iter().rev().find(|m| m.seen);
+            let rows = lesion
+                .measurements
+                .iter()
+                .map(|m| match first {
+                    Some(f) if m.seen => LesionRow {
+                        date: pretty_date(&m.date).into(),
+                        size: format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm).into(),
+                        volume: format!("{:.2} ml", m.volume_mm3 / 1000.0).into(),
+                        change: if m.date == f.date { "".into() } else { change(f.long_axis_mm, m.long_axis_mm).into() },
+                        seen: true,
+                    },
+                    _ => LesionRow {
+                        date: pretty_date(&m.date).into(),
+                        size: "not seen".into(),
+                        volume: "".into(),
+                        change: "".into(),
+                        seen: false,
+                    },
+                })
+                .collect();
+            LesionCard {
+                title: format!("Lesion {}", lesion.id).into(),
+                colour: ui_colour(colour(i)),
+                latest: last.map(|m| format!("{:.1} mm", m.long_axis_mm)).unwrap_or("not seen".into()).into(),
+                change: match (first, last) {
+                    (Some(f), Some(l)) if f.date != l.date => change(f.long_axis_mm, l.long_axis_mm).into(),
+                    _ => "".into(),
+                },
+                rows: model(rows),
+            }
+        })
+        .collect();
+    ui.set_cards(model(cards));
+
+    let sums = timeline::sums(track);
+    let base = sums.rows.iter().find(|r| Some(&r.date) == sums.baseline.as_ref()).and_then(|r| r.mm);
+    let rows = sums
+        .rows
+        .iter()
+        .map(|r| SumRow {
+            date: pretty_date(&r.date).into(),
+            text: match r.mm {
+                Some(mm) => format!("{mm:.1} mm"),
+                None => format!("– ({} of {} seen)", r.seen, sums.targets),
+            }
+            .into(),
+            change: match (base, r.mm) {
+                (Some(b), Some(mm)) if Some(&r.date) != sums.baseline.as_ref() => change(b, mm).into(),
+                _ => "".into(),
+            },
+        })
+        .collect();
+    ui.set_sums(model(rows));
+    ui.set_sum_title(format!("Sum of long axes, {} at baseline", plural(sums.targets, "lesion")).into());
+    let later = sums
+        .later
+        .iter()
+        .map(|(id, date)| format!("Lesion {id} is not in the sum: first seen {}.", pretty_date(date)).into())
+        .collect();
+    ui.set_later(model(later));
+}
+
+fn register_stage(stage: &str) -> &'static str {
+    match stage {
+        "queued" => "Waiting for another job to finish…",
+        "rigid" => "Lining up the scans…",
+        "deformable" => "Fine-tuning the alignment…",
+        "storing" => "Saving the aligned copy…",
+        _ => "Loading both scans…",
+    }
+}
+
+fn track_stage(stage: &str) -> String {
+    match stage {
+        "queued" => "waiting for another job".into(),
+        "fetching" | "running" | "starting" => "loading scans".into(),
+        other => other.into(),
+    }
+}
+
+/// Run `work` on another thread and wake the window for each answer.
+fn spawn(send: &Sender<Loaded>, ui: &Weak<AppWindow>, work: impl FnOnce(&dyn Fn(Loaded)) + Send + 'static) {
+    let (send, ui) = (send.clone(), ui.clone());
+    thread::spawn(move || {
+        let deliver = |loaded: Loaded| {
+            let _ = send.send(loaded);
+            let _ = ui.upgrade_in_event_loop(|ui| ui.invoke_loaded());
+        };
+        work(&deliver);
+    });
+}
+
+/// The open patient's scans, with which one is current and which compared.
+fn show_scans(ui: &AppWindow, view: &View) {
+    let items = view
+        .patient
+        .iter()
+        .enumerate()
+        .map(|(i, s)| RailItem {
+            title: pretty_date(&s.study_date).into(),
+            detail: format!("CT · {} slices", s.slices).into(),
+            tag: if i == 0 {
+                "Current".into()
+            } else if view.compare == Some(i) {
+                "Compare".into()
+            } else {
+                "".into()
+            },
+        })
+        .collect();
+    ui.set_scans(model(items));
+}
+
+/// The second viewport back to the aligned prior.
+fn leave_check(ui: &AppWindow, view: &mut View) {
+    view.check = None;
+    ui.set_prior_title("Prior".into());
+    ui.set_prior_markers(model(vec![]));
+    if let Some(i) = view.compare {
+        ui.set_prior_date(pretty_date(&view.patient[i].study_date).into());
+    } else {
+        ui.set_comparing(false);
+    }
+    if view.prior.is_some() {
+        ui.set_prior_note("Aligned to current".into());
+        ui.set_prior_message("".into());
+    } else {
+        ui.set_prior_note("".into());
+        ui.set_prior_slice(Image::default());
+        ui.set_prior_slice_text("".into());
+    }
+}
+
+fn start_compare(ui: &AppWindow, view: &mut View, i: usize, send: &Sender<Loaded>) {
+    let (current, prior) = (view.patient[0].clone(), view.patient[i].clone());
+    view.compare = Some(i);
+    view.prior = None;
+    leave_check(ui, view);
+    ui.set_compare(i as i32);
+    ui.set_comparing(true);
+    show_scans(ui, view);
+    ui.set_prior_message(register_stage("starting").into());
+
+    spawn(send, &ui.as_weak(), move |deliver| {
+        let uid = prior.series_uid.clone();
+        let result = service::register(&current, &prior, |stage| deliver(Loaded::PriorStage(uid.clone(), stage.into())))
+            .and_then(|aligned| service::volume(&current.study_uid, &aligned));
+        deliver(Loaded::Prior(uid, result));
+    });
+}
+
+fn close_compare(ui: &AppWindow, view: &mut View) {
+    view.compare = None;
+    view.prior = None;
+    view.check = None;
+    ui.set_compare(-1);
+    ui.set_comparing(false);
+}
+
+/// Forget the lesions and anything measured from them.
+fn reset_lesions(ui: &AppWindow, view: &mut View) {
+    view.lesions.clear();
+    view.track = None;
+    view.tracking = None;
+    view.generation += 1;
+    view.marking = false;
+    ui.set_marking(false);
+    if view.check.is_some() {
+        leave_check(ui, view);
+    }
+}
+
+fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>) {
+    let mut scans: Vec<Scan> = view.scans.iter().filter(|s| s.patient_id == id).cloned().collect();
+    scans.sort_by(|a, b| b.study_date.cmp(&a.study_date));
+    let current = scans[0].clone();
+
+    ui.set_patient_id(id.into());
+    ui.set_patient_detail(span(&scans).into());
+    ui.set_patient_open(true);
+
+    view.patient = scans;
+    view.current = None;
+    view.compare = None;
+    view.prior = None;
+    view.natives.clear();
+    reset_lesions(ui, view);
+    show_scans(ui, view);
+    ui.set_slice(Image::default());
+    ui.set_markers(model(vec![]));
+    ui.set_slice_text("".into());
+    ui.set_window_text("".into());
+    ui.set_date(pretty_date(&current.study_date).into());
+    ui.set_message("Loading…".into());
+    ui.set_status("".into());
+
+    spawn(send, &ui.as_weak(), move |deliver| {
+        let result = service::volume(&current.study_uid, &current.series_uid);
+        deliver(Loaded::Current(current.series_uid, result));
+    });
+
+    // compare with the first scan, the baseline, until another is picked
+    let oldest = view.patient.len() - 1;
+    if oldest > 0 {
+        start_compare(ui, view, oldest, send);
+    } else {
+        close_compare(ui, view);
+    }
+    panel(ui, view);
+}
+
+/// "4 scans · 2024-01-01 to 2025-07-01"
+fn span(scans: &[Scan]) -> String {
+    let (newest, oldest) = (&scans[0].study_date, &scans[scans.len() - 1].study_date);
+    match scans.len() {
+        1 => format!("1 scan · {}", pretty_date(newest)),
+        n => format!("{n} scans · {} to {}", pretty_date(oldest), pretty_date(newest)),
+    }
+}
+
+fn patient_ids(view: &View) -> Vec<String> {
+    let mut ids: Vec<String> = view.scans.iter().map(|s| s.patient_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn show_patients(ui: &AppWindow, view: &View) {
+    let items = patient_ids(view)
+        .iter()
+        .map(|id| {
+            let mut scans: Vec<Scan> = view.scans.iter().filter(|s| &s.patient_id == id).cloned().collect();
+            scans.sort_by(|a, b| b.study_date.cmp(&a.study_date));
+            RailItem { title: id.into(), detail: span(&scans).into(), tag: "".into() }
+        })
+        .collect();
+    ui.set_patients(model(items));
+}
+
+/// The slice a measurement is drawn on, in its own scan.
+fn slice_of(m: &Measurement, volume: &Volume) -> Option<usize> {
+    let last = volume.slices() - 1;
+    if let Some(outline) = &m.outline {
+        return Some(outline.slice.min(last));
+    }
+    let z = volume.geometry.to_voxel(m.point?)[0].round();
+    Some(z.clamp(0.0, last as f64) as usize)
+}
+
+fn main() -> anyhow::Result<()> {
+    slint::BackendSelector::new().backend_name("winit".into()).select()?;
+    let ui = AppWindow::new()?;
+    let view = Rc::new(RefCell::new(View {
+        scans: vec![],
+        patient: vec![],
+        compare: None,
+        current: None,
+        prior: None,
+        slice: 0,
+        window: Window::SOFT_TISSUE,
+        marking: false,
+        lesions: vec![],
+        track: None,
+        tracking: None,
+        generation: 0,
+        check: None,
+        natives: HashMap::new(),
+    }));
+
+    let weak = ui.as_weak();
+    ui.on_drag(move || {
+        weak.unwrap().window().with_winit_window(|w| {
+            let _ = w.drag_window();
+        });
+    });
+    let weak = ui.as_weak();
+    ui.on_minimize(move || weak.unwrap().window().set_minimized(true));
+    let weak = ui.as_weak();
+    ui.on_maximize(move || {
+        let ui = weak.unwrap();
+        let maximized = ui.window().is_maximized();
+        ui.window().set_maximized(!maximized);
+    });
+    ui.on_close_window(|| {
+        let _ = slint::quit_event_loop();
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_scroll(move |which, n| {
+        let mut view = state.borrow_mut();
+        // scrolling down goes towards the feet
+        let step = |slice: usize, slices: usize| slice.saturating_add_signed(-n as isize).min(slices - 1);
+        if which == 1 && view.check.is_some() {
+            let slices = view.check.as_ref().and_then(|c| view.natives.get(&c.series_uid)).map(Volume::slices);
+            if let (Some(slices), Some(check)) = (slices, view.check.as_mut()) {
+                check.slice = check.slice.map(|s| step(s, slices));
+            }
+        } else {
+            let Some(slices) = view.current.as_ref().map(Volume::slices) else { return };
+            view.slice = step(view.slice, slices);
+        }
+        show(&weak.unwrap(), &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_adjust_window(move |dx, dy| {
+        let mut view = state.borrow_mut();
+        view.window.width = (view.window.width + dx * 2.0).clamp(1.0, 4000.0);
+        view.window.center = (view.window.center + dy).clamp(-1024.0, 3071.0);
+        show(&weak.unwrap(), &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_toggle_marking(move || {
+        let mut view = state.borrow_mut();
+        view.marking = !view.marking;
+        weak.unwrap().set_marking(view.marking);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_mark(move |x, y| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(current) = &view.current else { return };
+        let [slices, rows, columns] = current.geometry.shape;
+        let (row, column) = (y.floor() as f64, x.floor() as f64);
+        if row < 0.0 || column < 0.0 || row >= rows as f64 || column >= columns as f64 {
+            return;
+        }
+        let (row, column) = current.geometry.flip(row, column);
+        let point = current.geometry.to_patient([view.slice as f64, row, column]);
+        view.lesions.push(point);
+        // a new lesion makes any result, finished or running, out of date
+        view.track = None;
+        view.tracking = None;
+        view.generation += 1;
+        if view.check.is_some() {
+            leave_check(&ui, &mut view);
+        }
+        ui.set_status(format!("Lesion {} marked on slice {}.", view.lesions.len(), slices - view.slice).into());
+        show(&ui, &view);
+        panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_clear_lesions(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        reset_lesions(&ui, &mut view);
+        ui.set_status("".into());
+        show(&ui, &view);
+        panel(&ui, &view);
+    });
+
+    // Loading happens on other threads, so the window never freezes.
+    let (send, received) = mpsc::channel::<Loaded>();
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_track(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        if view.lesions.is_empty() || view.patient.len() < 2 || view.tracking.is_some() {
+            return;
+        }
+        view.generation += 1;
+        view.tracking = Some("starting".into());
+        view.marking = false;
+        ui.set_marking(false);
+        let generation = view.generation;
+        let (current, priors, points) = (view.patient[0].clone(), view.patient[1..].to_vec(), view.lesions.clone());
+        ui.set_status("Tracking. Each earlier scan not yet aligned takes 1-2 minutes.".into());
+        panel(&ui, &view);
+        spawn(&sender, &ui.as_weak(), move |deliver| {
+            let result = service::track(&current, &priors, &points, |stage| {
+                deliver(Loaded::TrackStage(generation, track_stage(stage)))
+            });
+            deliver(Loaded::Track(generation, result));
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_check(move |c, r| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(m) = view.track.as_ref().and_then(|t| t.lesions.get(c as usize)?.measurements.get(r as usize)).cloned()
+        else {
+            return;
+        };
+        let (c, r) = (c as usize, r as usize);
+        let what = match (&m.outline, m.seen) {
+            (_, false) => format!("not seen. {}", m.reason),
+            (Some(_), true) => "the outline is what was measured, the white line its long axis.".into(),
+            (None, true) => "measured around the ring.".into(),
+        };
+        ui.set_status(format!("Lesion {} on {}: {what}", c + 1, pretty_date(&m.date)).into());
+
+        // the current scan: just go to the slice
+        if m.date == view.patient[0].study_date {
+            if view.check.is_some() {
+                leave_check(&ui, &mut view);
+            }
+            if let Some(slice) = view.current.as_ref().and_then(|v| slice_of(&m, v)) {
+                view.slice = slice;
+            }
+            show(&ui, &view);
+            return;
+        }
+
+        let Some(scan) = view.patient.iter().find(|s| s.study_date == m.date).cloned() else { return };
+        let slice = view.natives.get(&scan.series_uid).and_then(|v| slice_of(&m, v));
+        view.check = Some(Check { lesion: c, row: r, series_uid: scan.series_uid.clone(), slice });
+        ui.set_comparing(true);
+        ui.set_prior_title(format!("Lesion {} as measured", c + 1).into());
+        ui.set_prior_date(pretty_date(&m.date).into());
+        ui.set_prior_note("Its own scan, not aligned".into());
+        if slice.is_some() {
+            ui.set_prior_message("".into());
+            show(&ui, &view);
+        } else {
+            ui.set_prior_slice(Image::default());
+            ui.set_prior_slice_text("".into());
+            ui.set_prior_markers(model(vec![]));
+            ui.set_prior_message("Loading…".into());
+            spawn(&sender, &ui.as_weak(), move |deliver| {
+                let result = service::volume(&scan.study_uid, &scan.series_uid);
+                deliver(Loaded::Native(scan.series_uid, result));
+            });
+        }
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_open_patient(move |i| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(id) = patient_ids(&view).get(i as usize).cloned() else { return };
+        open_patient(&ui, &mut view, &id, &sender);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_pick_scan(move |i| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let i = i as usize;
+        if view.check.is_some() {
+            leave_check(&ui, &mut view);
+            show(&ui, &view);
+        }
+        // the newest scan is always the current one
+        if i == 0 || view.compare == Some(i) || i >= view.patient.len() {
+            return;
+        }
+        start_compare(&ui, &mut view, i, &sender);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_back(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        view.patient.clear();
+        view.current = None;
+        view.natives.clear();
+        reset_lesions(&ui, &mut view);
+        close_compare(&ui, &mut view);
+        ui.set_patient_open(false);
+        ui.set_slice(Image::default());
+        ui.set_markers(model(vec![]));
+        ui.set_slice_text("".into());
+        ui.set_window_text("".into());
+        ui.set_date("".into());
+        ui.set_status("".into());
+        ui.set_message("Pick a patient on the left".into());
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_loaded(move || {
+        let ui = weak.unwrap();
+        while let Ok(loaded) = received.try_recv() {
+            let mut view = state.borrow_mut();
+            let current_uid = view.patient.first().map(|s| s.series_uid.clone());
+            let prior_uid = view.compare.map(|i| view.patient[i].series_uid.clone());
+            match loaded {
+                Loaded::Scans(Ok(scans)) => {
+                    view.scans = scans;
+                    show_patients(&ui, &view);
+                    ui.set_message("Pick a patient on the left".into());
+                }
+                Loaded::Scans(Err(_)) => {
+                    ui.set_message("The Argus service is not running. Start it, then open Argus again.".into());
+                }
+                Loaded::Current(uid, result) => {
+                    if current_uid.as_ref() != Some(&uid) {
+                        continue;
+                    }
+                    match result {
+                        Ok(volume) => {
+                            ui.set_message("".into());
+                            view.slice = volume.slices() / 2;
+                            view.current = Some(volume);
+                            show(&ui, &view);
+                            panel(&ui, &view);
+                        }
+                        Err(error) => ui.set_message(format!("Could not open this scan: {error}").into()),
+                    }
+                }
+                Loaded::PriorStage(uid, stage) => {
+                    if prior_uid.as_ref() == Some(&uid) && view.prior.is_none() && view.check.is_none() {
+                        ui.set_prior_message(register_stage(&stage).into());
+                    }
+                }
+                Loaded::Prior(uid, result) => {
+                    if prior_uid.as_ref() != Some(&uid) {
+                        continue;
+                    }
+                    let in_check = view.check.is_some();
+                    match result {
+                        Ok(prior) => {
+                            let fits = view.current.as_ref().is_none_or(|c| c.geometry.shape == prior.geometry.shape);
+                            if !fits {
+                                ui.set_prior_message("The aligned copy does not match the current scan.".into());
+                                continue;
+                            }
+                            view.prior = Some(prior);
+                            if !in_check {
+                                ui.set_prior_message("".into());
+                                ui.set_prior_note("Aligned to current".into());
+                                show(&ui, &view);
+                            }
+                        }
+                        Err(error) if !in_check => ui.set_prior_message(format!("Could not align this scan: {error}").into()),
+                        Err(_) => {}
+                    }
+                }
+                Loaded::TrackStage(generation, stage) => {
+                    if generation == view.generation && view.tracking.is_some() {
+                        view.tracking = Some(stage);
+                        panel(&ui, &view);
+                    }
+                }
+                Loaded::Track(generation, result) => {
+                    if generation != view.generation {
+                        continue;
+                    }
+                    view.tracking = None;
+                    match result {
+                        Ok(track) => {
+                            let seen_now = track.lesions.iter().filter(|l| l.at(&view.patient[0].study_date).is_some()).count();
+                            ui.set_status(
+                                format!(
+                                    "Tracked {} through {}, {} measured on the current scan. Click a row to see it.",
+                                    plural(track.lesions.len(), "lesion"),
+                                    plural(track.dates.len(), "scan"),
+                                    seen_now
+                                )
+                                .into(),
+                            );
+                            view.track = Some(track);
+                        }
+                        Err(error) => ui.set_status(format!("Tracking failed: {error}").into()),
+                    }
+                    show(&ui, &view);
+                    panel(&ui, &view);
+                }
+                Loaded::Native(uid, result) => {
+                    match result {
+                        Ok(volume) => {
+                            view.natives.insert(uid.clone(), volume);
+                        }
+                        Err(error) => {
+                            if view.check.as_ref().is_some_and(|c| c.series_uid == uid) {
+                                ui.set_prior_message(format!("Could not open this scan: {error}").into());
+                            }
+                            continue;
+                        }
+                    }
+                    // now the scan is here, find the slice to show
+                    let View { check, natives, track, .. } = &mut *view;
+                    if let (Some(check), Some(track)) = (check.as_mut(), track.as_ref()) {
+                        if check.series_uid == uid && check.slice.is_none() {
+                            let m = &track.lesions[check.lesion].measurements[check.row];
+                            check.slice = natives.get(&uid).and_then(|v| slice_of(m, v));
+                            ui.set_prior_message(
+                                if check.slice.is_some() { "" } else { "Nothing to show: no point or outline." }.into(),
+                            );
+                        }
+                    }
+                    show(&ui, &view);
+                }
+            }
+        }
+    });
+
+    ui.set_message("Loading…".into());
+    let weak = ui.as_weak();
+    spawn(&send, &weak, |deliver| deliver(Loaded::Scans(service::scans())));
+
+    ui.run()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volume::Geometry;
+
+    fn volume(orientation: [f64; 6]) -> Volume {
+        let geometry = Geometry { shape: [1, 2, 3], spacing: [1.0; 3], origin: [0.0; 3], orientation };
+        let bytes: Vec<u8> = (0..6i16).flat_map(|i| (i * 100).to_le_bytes()).collect();
+        Volume::from_bytes(geometry, &bytes).unwrap()
+    }
+
+    /// The pixel `render` draws a voxel on, found by its grey.
+    fn drawn_at(v: &Volume, row: usize, column: usize) -> usize {
+        let hu = (row * 3 + column) as f64 * 100.0;
+        let rgba = v.render(0, Window { center: 250.0, width: 500.0 });
+        let grey = Window { center: 250.0, width: 500.0 }.grey(hu as i16);
+        rgba.chunks(4).position(|p| p[0] == grey).unwrap()
+    }
+
+    #[test]
+    fn outline_lands_on_its_voxel() {
+        for orientation in [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]] {
+            let v = volume(orientation);
+            let outline = Outline { slice: 0, edge: vec![[0, 2]], long_axis: vec![] };
+            let mut rgba = v.render(0, Window { center: 250.0, width: 500.0 });
+            paint(&mut rgba, &v, &outline, 0, [1, 2, 3]);
+            let painted = rgba.chunks(4).position(|p| p[..3] == [1, 2, 3]).unwrap();
+            assert_eq!(painted, drawn_at(&v, 0, 2));
+        }
+    }
+
+    #[test]
+    fn other_slices_are_left_alone() {
+        let v = volume([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let outline = Outline { slice: 5, edge: vec![[0, 0]], long_axis: vec![[0, 0], [1, 2]] };
+        let before = v.render(0, Window::SOFT_TISSUE);
+        let mut after = before.clone();
+        paint(&mut after, &v, &outline, 0, [1, 2, 3]);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn dates_are_days_apart() {
+        assert_eq!(days("19700101"), 0.0);
+        assert_eq!(days("20240701") - days("20240101"), 182.0);
+    }
+}

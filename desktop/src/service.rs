@@ -1,0 +1,114 @@
+//! Talks to the Python service.
+
+use std::io::Read;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::timeline::Track;
+use crate::volume::{Geometry, Volume};
+
+const SERVICE: &str = "http://127.0.0.1:8000";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Scan {
+    pub patient_id: String,
+    pub study_date: String,
+    pub study_uid: String,
+    pub series_uid: String,
+    pub slices: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct Job {
+    id: String,
+    status: String,
+    stage: Option<String>,
+    result: Option<Value>,
+    error: Option<String>,
+}
+
+fn get(path: &str) -> ureq::Request {
+    // a scan read from a cold disk can take 20 s
+    ureq::get(&format!("{SERVICE}{path}")).timeout(Duration::from_secs(120))
+}
+
+pub fn scans() -> Result<Vec<Scan>> {
+    let body = get("/scans").call()?.into_string()?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+pub fn volume(study_uid: &str, series_uid: &str) -> Result<Volume> {
+    let response = get("/volume")
+        .query("study_uid", study_uid)
+        .query("series_uid", series_uid)
+        .call()?;
+
+    let header = response.header("X-Geometry").context("no geometry")?;
+    let geometry: Geometry = serde_json::from_str(header)?;
+
+    let mut bytes = Vec::new();
+    response.into_reader().read_to_end(&mut bytes)?;
+    Volume::from_bytes(geometry, &bytes)
+}
+
+/// Submit a job and wait for it, telling `stage` what it is doing.
+fn run_job(request: Value, mut stage: impl FnMut(&str)) -> Result<Value> {
+    let body = ureq::post(&format!("{SERVICE}/jobs"))
+        .timeout(Duration::from_secs(30))
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())?
+        .into_string()?;
+    let mut job: Job = serde_json::from_str(&body)?;
+
+    loop {
+        match job.status.as_str() {
+            "done" => return job.result.context("job finished without a result"),
+            "failed" => {
+                // the last line of the traceback is the message
+                let error = job.error.unwrap_or_default();
+                bail!("{}", error.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("job failed"))
+            }
+            "cancelled" => bail!("job was cancelled"),
+            "queued" => stage("queued"),
+            _ => stage(job.stage.as_deref().unwrap_or("starting")),
+        }
+        thread::sleep(Duration::from_secs(1));
+        job = serde_json::from_str(&get(&format!("/jobs/{}", job.id)).call()?.into_string()?)?;
+    }
+}
+
+/// Register `prior` onto `current`. Returns the aligned copy's series UID,
+/// stored in the current study on the current scan's grid.
+pub fn register(current: &Scan, prior: &Scan, stage: impl FnMut(&str)) -> Result<String> {
+    let request = json!({
+        "model": "register",
+        "study_uid": current.study_uid,
+        "series_uid": current.series_uid,
+        "prior_study_uid": prior.study_uid,
+        "prior_series_uid": prior.series_uid,
+        "prior_study_date": crate::pretty_date(&prior.study_date),
+    });
+    let result = run_job(request, stage)?;
+    Ok(result["registered_series_uid"].as_str().context("no aligned series in the result")?.to_string())
+}
+
+/// Follow lesions (points in the current scan, mm) through every earlier scan.
+pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl FnMut(&str)) -> Result<Track> {
+    let priors: Vec<Value> = priors
+        .iter()
+        .map(|p| json!({"study_uid": p.study_uid, "series_uid": p.series_uid, "date": p.study_date}))
+        .collect();
+    let request = json!({
+        "model": "track",
+        "study_uid": current.study_uid,
+        "series_uid": current.series_uid,
+        "study_date": current.study_date,
+        "points": points,
+        "priors": priors,
+    });
+    Ok(serde_json::from_value(run_job(request, stage)?)?)
+}

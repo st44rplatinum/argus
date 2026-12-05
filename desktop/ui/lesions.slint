@@ -1,0 +1,195 @@
+import { Theme } from "theme.slint";
+
+export struct ChartLine {
+    colour: color,
+    commands: string,
+}
+
+export struct ChartDot {
+    x: float,
+    y: float,
+    colour: color,
+}
+
+export struct ChartLabel {
+    x: float,
+    y: float,
+    text: string,
+}
+
+export struct LesionRow {
+    date: string,
+    size: string,
+    volume: string,
+    change: string,
+    seen: bool,
+}
+
+export struct LesionCard {
+    title: string,
+    colour: color,
+    latest: string,
+    change: string,
+    rows: [LesionRow],
+}
+
+export struct SumRow {
+    date: string,
+    text: string,
+    change: string,
+}
+
+component Heading inherits Text {
+    color: Theme.text-secondary;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+}
+
+component Small inherits Text {
+    font-size: 12px;
+    color: Theme.text-primary;
+    vertical-alignment: center;
+}
+
+/// The lesions, their sizes over time, and the sum.
+export component LesionPanel inherits Rectangle {
+    in property <string> hint;
+    in property <[ChartLine]> lines;
+    in property <[ChartDot]> dots;
+    in property <[ChartLabel]> labels;
+    in property <[LesionCard]> cards;
+    in property <[SumRow]> sums;
+    in property <string> sum-title;
+    in property <[string]> later;
+    callback check(int, int);
+
+    background: Theme.surface;
+
+    Flickable {
+        viewport-height: column.preferred-height;
+
+        column := VerticalLayout {
+            alignment: start;
+            padding: 14px;
+            spacing: 8px;
+
+            Heading { text: "LESIONS OVER TIME"; }
+
+            if root.hint != "": Text {
+                text: root.hint;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            if root.lines.length > 0: Rectangle {
+                height: 124px;
+
+                Path {
+                    width: parent.width;
+                    height: 120px;
+                    viewbox-width: 316;
+                    viewbox-height: 120;
+                    stroke: Theme.border;
+                    stroke-width: 1px;
+                    commands: "M 30 8 L 30 102 L 312 102";
+                }
+
+                for line in root.lines: Path {
+                    width: parent.width;
+                    height: 120px;
+                    viewbox-width: 316;
+                    viewbox-height: 120;
+                    stroke: line.colour;
+                    stroke-width: 1.5px;
+                    commands: line.commands;
+                }
+
+                for dot in root.dots: Rectangle {
+                    x: dot.x * parent.width / 316 - 2.5px;
+                    y: dot.y * 1px - 2.5px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: dot.colour;
+                }
+
+                for label in root.labels: Text {
+                    x: label.x * parent.width / 316 - self.width / 2;
+                    y: label.y * 1px - self.height / 2;
+                    text: label.text;
+                    color: Theme.text-secondary;
+                    font-size: 10px;
+                }
+            }
+
+            for card[c] in root.cards: VerticalLayout {
+                spacing: 2px;
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 8px;
+                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: card.colour; }
+                    }
+                    Small { text: card.title; font-weight: 600; horizontal-stretch: 1; }
+                    Small { text: card.latest; }
+                    Small { text: card.change; width: 48px; horizontal-alignment: right; }
+                }
+
+                for row[r] in card.rows: Rectangle {
+                    height: 22px;
+                    border-radius: 3px;
+                    background: touch.has-hover ? Theme.surface-hover : transparent;
+
+                    touch := TouchArea {
+                        clicked => { root.check(c, r); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 8px;
+                        Small { text: row.date; width: 76px; color: row.seen ? Theme.text-primary : Theme.text-secondary; }
+                        Small { text: row.size; horizontal-stretch: 1; horizontal-alignment: right; color: row.seen ? Theme.text-primary : Theme.text-secondary; }
+                        Small { text: row.volume; width: 56px; horizontal-alignment: right; }
+                        Small { text: row.change; width: 44px; horizontal-alignment: right; }
+                    }
+                }
+            }
+
+            if root.sums.length > 0: VerticalLayout {
+                spacing: 2px;
+                Rectangle { height: 1px; background: Theme.border; }
+                Small { text: root.sum-title; font-weight: 600; height: 28px; }
+                for row in root.sums: HorizontalLayout {
+                    height: 20px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 8px;
+                    Small { text: row.date; width: 76px; }
+                    Small { text: row.text; horizontal-stretch: 1; horizontal-alignment: right; }
+                    Small { text: row.change; width: 44px; horizontal-alignment: right; }
+                }
+            }
+
+            for note in root.later: Text {
+                text: note;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            if root.cards.length > 0 && root.lines.length > 0: Text {
+                text: "Click a row to see that measurement on its own scan.";
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

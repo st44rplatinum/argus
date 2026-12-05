@@ -53,3 +53,6 @@ docs/
 
 # local Claude Code settings
 .claude/
+
+# Rust build folder
+target/

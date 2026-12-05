@@ -1,0 +1,97 @@
+import { Theme } from "theme.slint";
+
+component WindowButton inherits Rectangle {
+    in property <string> icon;
+    in property <color> hover-color: Theme.surface-hover;
+    callback clicked();
+
+    width: 46px;
+    background: touch.has-hover ? hover-color : transparent;
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        stroke: Theme.text-primary;
+        stroke-width: 1.2px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: root.icon;
+    }
+}
+
+export component TitleBar inherits Rectangle {
+    callback drag();
+    callback minimize();
+    callback maximize();
+    callback close();
+
+    height: 40px;
+    background: Theme.bar;
+
+    // Under the buttons, so they get their clicks first. A few pixels of
+    // movement before dragging, so a double click still works.
+    TouchArea {
+        property <bool> dragging;
+
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                self.dragging = false;
+            }
+        }
+        moved => {
+            if !self.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+                self.dragging = true;
+                root.drag();
+            }
+        }
+        double-clicked => {
+            root.maximize();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+
+        Text {
+            text: "Argus";
+            color: white;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        WindowButton {
+            icon: "M 0 5 L 10 5";
+            clicked => {
+                root.minimize();
+            }
+        }
+
+        WindowButton {
+            icon: "M 0 0 L 10 0 L 10 10 L 0 10 Z";
+            clicked => {
+                root.maximize();
+            }
+        }
+
+        WindowButton {
+            icon: "M 0 0 L 10 10 M 10 0 L 0 10";
+            hover-color: #e81123;
+            clicked => {
+                root.close();
+            }
+        }
+    }
+}

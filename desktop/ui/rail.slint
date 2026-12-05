@@ -1,0 +1,113 @@
+import { Theme } from "theme.slint";
+
+export struct RailItem {
+    title: string,
+    detail: string,
+    tag: string,
+}
+
+component Heading inherits Text {
+    color: Theme.text-secondary;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+}
+
+component Row inherits Rectangle {
+    in property <RailItem> item;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 48px;
+    border-radius: 4px;
+    background: root.selected ? Theme.selected : touch.has-hover ? Theme.surface-hover : transparent;
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VerticalLayout {
+        padding: 8px;
+        Text { text: root.item.title; color: Theme.text-primary; font-weight: 600; }
+        Text { text: root.item.detail; color: Theme.text-secondary; font-size: 11px; }
+    }
+
+    if root.item.tag != "": Rectangle {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        width: tag.preferred-width + 12px;
+        height: 18px;
+        border-radius: 3px;
+        background: #35b6c92e;
+
+        tag := Text {
+            text: root.item.tag;
+            color: Theme.accent;
+            font-size: 11px;
+        }
+    }
+}
+
+/// Patients, or one patient's scans.
+export component Rail inherits Rectangle {
+    in property <bool> patient-open;
+    in property <[RailItem]> patients;
+    in property <[RailItem]> scans;
+    in property <string> patient-id;
+    in property <string> patient-detail;
+    in property <int> compare: -1;
+    callback open-patient(int);
+    callback back();
+    callback pick-scan(int);
+
+    background: Theme.surface;
+
+    Flickable {
+        viewport-height: list.preferred-height;
+
+        list := VerticalLayout {
+            alignment: start;
+            padding: 8px;
+            spacing: 2px;
+
+            if !root.patient-open: Heading { text: "PATIENTS"; height: 28px; vertical-alignment: center; }
+            if !root.patient-open: VerticalLayout {
+                spacing: 2px;
+                for patient[i] in root.patients: Row {
+                    item: patient;
+                    clicked => { root.open-patient(i); }
+                }
+            }
+
+            if root.patient-open: Rectangle {
+                height: 28px;
+                back-touch := TouchArea {
+                    clicked => { root.back(); }
+                }
+                Text {
+                    x: 0;
+                    text: "‹  All patients";
+                    color: back-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                }
+            }
+            if root.patient-open: VerticalLayout {
+                padding-top: 6px;
+                padding-bottom: 14px;
+                Heading { text: "PATIENT"; }
+                Text { text: root.patient-id; color: white; font-size: 16px; font-weight: 600; }
+                Text { text: root.patient-detail; color: Theme.text-secondary; font-size: 11px; }
+            }
+            if root.patient-open: Heading { text: "SCANS"; height: 24px; }
+            if root.patient-open: VerticalLayout {
+                spacing: 2px;
+                for scan[i] in root.scans: Row {
+                    item: scan;
+                    selected: i == 0 || i == root.compare;
+                    clicked => { root.pick-scan(i); }
+                }
+            }
+        }
+    }
+}

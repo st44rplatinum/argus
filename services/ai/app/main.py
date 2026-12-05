@@ -6,11 +6,15 @@ work that takes minutes — which is everything once a real model is involved.
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
+from functools import lru_cache
 
+import numpy as np
 from dicomweb_client.api import DICOMwebClient
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydicom.dataset import Dataset
 from pydantic import BaseModel
 
 from . import db, jobs, worker
@@ -23,7 +27,7 @@ from .config import (
     MODEL_VERSION,
 )
 from .dicom_seg import build_segmentation, store_segmentation
-from .dicomweb import client_for, load_series
+from .dicomweb import Volume, client_for, load_series
 from .segment import calculate_bounding_box, threshold_segment
 
 
@@ -61,6 +65,11 @@ def client() -> DICOMwebClient:
     if _client is None:
         _client = client_for(DICOMWEB_URL)
     return _client
+
+
+@lru_cache(maxsize=4)
+def cached_load_series(study_uid: str, series_uid: str) -> Volume:
+    return load_series(client(), study_uid, series_uid)
 
 
 class SegmentRequest(BaseModel):
@@ -104,11 +113,84 @@ def health():
     }
 
 
+@app.get("/scans")
+def scans():
+    items = client().search_for_series(
+        search_filters={"Modality": "CT"},
+        fields=[
+            "PatientID",
+            "StudyDate",
+            "SeriesDescription",
+            "NumberOfSeriesRelatedInstances",
+            "StudyInstanceUID",
+            "SeriesInstanceUID",
+        ],
+        get_remaining=True,
+    )
+
+    result = []
+    for item in items:
+        dataset = Dataset.from_json(item)
+        description = str(getattr(dataset, "SeriesDescription", ""))
+        if "registered" in description.lower():
+            continue
+
+        study_uid = getattr(dataset, "StudyInstanceUID", None)
+        series_uid = getattr(dataset, "SeriesInstanceUID", None)
+        if not study_uid or not series_uid:
+            continue
+
+        result.append(
+            {
+                "patient_id": str(getattr(dataset, "PatientID", "")),
+                "study_date": str(getattr(dataset, "StudyDate", "")),
+                "study_uid": str(study_uid),
+                "series_uid": str(series_uid),
+                "slices": int(getattr(dataset, "NumberOfSeriesRelatedInstances", 0) or 0),
+            }
+        )
+
+    # Stable sorts: newest first inside each patient, patients together.
+    result.sort(key=lambda scan: scan["study_date"], reverse=True)
+    result.sort(key=lambda scan: scan["patient_id"])
+    return result
+
+
+@app.get("/volume")
+def volume(study_uid: str, series_uid: str):
+    try:
+        loaded = cached_load_series(study_uid, series_uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Could not load series: {exc}"
+        ) from exc
+
+    geometry = {
+        "shape": list(loaded.shape),
+        "spacing": list(loaded.spacing),
+        "origin": list(loaded.origin),
+        "orientation": list(loaded.orientation),
+    }
+    voxels = (
+        np.rint(loaded.array)
+        .clip(-32768, 32767)
+        .astype("<i2")
+        .tobytes()
+    )
+    return Response(
+        voxels,
+        media_type="application/octet-stream",
+        headers={"X-Geometry": json.dumps(geometry, separators=(",", ":"))},
+    )
+
+
 @app.post("/segment")
 def segment(request: SegmentRequest):
     """Synchronous. Fine for a threshold, useless for anything slower."""
     try:
-        volume = load_series(client(), request.study_uid, request.series_uid)
+        volume = cached_load_series(request.study_uid, request.series_uid)
     except ValueError as exc:
         # A series that exists but is not a coherent volume. Not "not found".
         raise HTTPException(status_code=422, detail=str(exc)) from exc
