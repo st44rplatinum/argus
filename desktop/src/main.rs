@@ -126,8 +126,10 @@ fn paint(rgba: &mut [u8], volume: &Volume, outline: &Outline, slice: usize, c: [
     }
 }
 
-/// Numbered dots for lesions near this slice.
-fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize) -> ModelRc<Marker> {
+/// Numbered rings for lesions near this slice. A lesion whose outline is
+/// drawn here loses its ring, which would cover a small one, and its number
+/// moves to the outline's top right corner.
+fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize, outlines: &[(usize, &Outline)]) -> ModelRc<Marker> {
     let items = points
         .iter()
         .filter_map(|(i, point)| {
@@ -136,17 +138,32 @@ fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize) -> Model
             if away > 6.0 {
                 return None;
             }
-            let (row, column) = volume.geometry.flip(row, column);
+            let drawn = outlines.iter().find(|(o, outline)| o == i && outline.slice == slice && !outline.edge.is_empty());
+            let (x, y) = match drawn {
+                Some((_, outline)) => corner(volume, outline),
+                None => {
+                    let (row, column) = volume.geometry.flip(row, column);
+                    ((column + 0.5) as f32, (row + 0.5) as f32)
+                }
+            };
             Some(Marker {
-                x: (column + 0.5) as f32,
-                y: (row + 0.5) as f32,
+                x,
+                y,
                 label: (i + 1).to_string().into(),
                 colour: ui_colour(colour(*i)),
                 near: away <= 1.0,
+                ring: drawn.is_none(),
             })
         })
         .collect();
     model(items)
+}
+
+/// Top right of an outline as shown, in image pixels.
+fn corner(volume: &Volume, outline: &Outline) -> (f32, f32) {
+    let shown = outline.edge.iter().map(|[row, column]| volume.geometry.flip(*row as f64, *column as f64));
+    let (top, right) = shown.fold((f64::MAX, f64::MIN), |(t, r), (row, column)| (t.min(row), r.max(column)));
+    (right as f32, top as f32)
 }
 
 fn slice_text(slice: usize, slices: usize) -> String {
@@ -160,18 +177,23 @@ fn show(ui: &AppWindow, view: &View) {
     let current_date = &view.patient[0].study_date;
 
     let mut rgba = current.render(view.slice, view.window);
-    if let Some(track) = &view.track {
-        for (i, lesion) in track.lesions.iter().enumerate() {
-            if let Some(outline) = lesion.at(current_date).and_then(|m| m.outline.as_ref()) {
-                paint(&mut rgba, current, outline, view.slice, colour(i));
-            }
-        }
+    let outlines: Vec<(usize, &Outline)> = match &view.track {
+        Some(track) => track
+            .lesions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, lesion)| Some((i, lesion.at(current_date)?.outline.as_ref()?)))
+            .collect(),
+        None => vec![],
+    };
+    for (i, outline) in &outlines {
+        paint(&mut rgba, current, outline, view.slice, colour(*i));
     }
     let points: Vec<(usize, [f64; 3])> = view.lesions.iter().copied().enumerate().collect();
     ui.set_slice(image(&rgba, current));
     ui.set_image_width(columns as i32);
     ui.set_image_height(rows as i32);
-    ui.set_markers(markers(current, &points, view.slice));
+    ui.set_markers(markers(current, &points, view.slice, &outlines));
     ui.set_slice_text(slice_text(view.slice, slices).into());
     ui.set_window_text(format!("W {:.0}  L {:.0}", view.window.width, view.window.center).into());
 
@@ -188,7 +210,8 @@ fn show(ui: &AppWindow, view: &View) {
             ui.set_prior_slice(image(&rgba, native));
             ui.set_prior_width(columns as i32);
             ui.set_prior_height(rows as i32);
-            ui.set_prior_markers(markers(native, &point, slice));
+            let outline: Vec<(usize, &Outline)> = m.outline.iter().map(|o| (check.lesion, o)).collect();
+            ui.set_prior_markers(markers(native, &point, slice, &outline));
             ui.set_prior_slice_text(slice_text(slice, slices).into());
         }
         None => {
@@ -198,7 +221,7 @@ fn show(ui: &AppWindow, view: &View) {
                 ui.set_prior_slice(image(&prior.render(view.slice, view.window), prior));
                 ui.set_prior_width(columns as i32);
                 ui.set_prior_height(rows as i32);
-                ui.set_prior_markers(markers(current, &points, view.slice));
+                ui.set_prior_markers(markers(current, &points, view.slice, &[]));
                 ui.set_prior_slice_text(slice_text(view.slice, slices).into());
             }
         }
@@ -929,6 +952,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::Model;
     use volume::Geometry;
 
     fn volume(orientation: [f64; 6]) -> Volume {
@@ -965,6 +989,18 @@ mod tests {
         let mut after = before.clone();
         paint(&mut after, &v, &outline, 0, [1, 2, 3]);
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn an_outlined_lesion_loses_its_ring() {
+        let v = volume([-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+        let outline = Outline { slice: 0, edge: vec![[0, 1], [1, 2]], long_axis: vec![] };
+        let point = [(0, [-1.0, -1.0, 0.0])];
+        let ring = markers(&v, &point, 0, &[]).row_data(0).unwrap();
+        let outlined = markers(&v, &point, 0, &[(0, &outline)]).row_data(0).unwrap();
+        assert!(ring.ring && !outlined.ring);
+        // flipped, the outline's top right is row 0, column 1
+        assert_eq!((outlined.x, outlined.y), (1.0, 0.0));
     }
 
     #[test]

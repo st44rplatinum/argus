@@ -108,6 +108,26 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
         "contrast_hu": contrast,
         # kept for older results and the panel's first column
         "diameter_mm": axes["long_mm"],
+        "outline": _outline(mask, axes, lower),
+    }
+
+
+def _outline(mask, axes, lower):
+    """What grew on the long axis slice, so a leak shows, in the scan's own voxels.
+
+    The mask is the box cut around the point, so `lower` (x, y, z) is added
+    back to reach (slice, row, column) of the whole scan.
+    """
+    from ..recist import _edge
+
+    z = axes["slice"]
+    if z is None:
+        return None
+    dx, dy, dz = (int(v) for v in lower)
+    return {
+        "slice": z + dz,
+        "edge": [[int(row) + dy, int(col) + dx] for row, col in _edge(mask[z])],
+        "long_axis": [[row + dy, col + dx] for _, row, col in axes["long_ends_zyx"]],
     }
 
 

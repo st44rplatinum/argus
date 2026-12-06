@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import numpy as np
 import pytest
 import SimpleITK as sitk
@@ -82,3 +83,19 @@ def test_a_grainy_scan_does_not_measure_as_empty():
     grainy = sitk.GetImageFromArray(sitk.GetArrayFromImage(image) + noise)
     for seed in ((20.0, 20.0, 20.0), (22.0, 19.0, 20.0), (18.0, 21.0, 22.0)):
         assert measure_lesion(grainy, seed)["volume_mm3"] == pytest.approx(truth, rel=0.3)
+
+
+def test_outline_is_in_the_whole_scans_voxels():
+    # radius 12 starts the box at 8, so a missing offset shows
+    image, _ = liver_with_lesion(1.0)
+    outline = measure_lesion(image, (20.0, 20.0, 20.0), radius_mm=12)["outline"]
+
+    assert outline["slice"] in (19, 20, 21)
+    edge = np.asarray(outline["edge"])
+    assert len(edge) > 0
+    distances = np.hypot(edge[:, 0] - 20, edge[:, 1] - 20)
+    assert np.all((distances >= 7) & (distances <= 10))
+    (r1, c1), (r2, c2) = outline["long_axis"]
+    assert 16 <= np.hypot(r1 - r2, c1 - c2) <= 19
+    # numpy integers don't go through JSON
+    json.dumps(outline)

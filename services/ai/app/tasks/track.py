@@ -16,6 +16,7 @@ def _row(date, measured):
         "volume_mm3": measured["volume_mm3"],
         "long_axis_mm": measured["long_axis_mm"],
         "short_axis_mm": measured["short_axis_mm"],
+        "outline": measured["outline"],
     }
 
 

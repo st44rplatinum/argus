@@ -11,6 +11,8 @@ export struct Marker {
     label: string,
     colour: color,
     near: bool,
+    // off when the outline is drawn instead
+    ring: bool,
 }
 
 export component Viewport inherits Rectangle {
@@ -56,7 +58,7 @@ export component Viewport inherits Rectangle {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        border-width: 1.5px;
+        border-width: m.ring ? 1.5px : 0px;
         border-color: m.colour;
         opacity: m.near ? 1 : 0.35;
 
