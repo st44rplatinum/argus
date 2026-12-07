@@ -3,6 +3,7 @@
 mod launch;
 mod service;
 mod space;
+mod store;
 mod timeline;
 mod volume;
 
@@ -16,6 +17,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 use service::Scan;
+use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Track, change, summary};
 use volume::{Volume, Window};
 
@@ -31,9 +33,18 @@ const COLOURS: [[u8; 3]; 6] = [
     [0xf8, 0x71, 0x71],
 ];
 
-fn colour(lesion: usize) -> [u8; 3] {
-    COLOURS[lesion % COLOURS.len()]
+/// By lesion number, so a lesion keeps its colour when another is deleted.
+fn colour(id: usize) -> [u8; 3] {
+    COLOURS[(id + COLOURS.len() - 1) % COLOURS.len()]
 }
+
+// soft tissue, liver, lung, bone: keys 1 to 4
+const PRESETS: [Window; 4] = [
+    Window::SOFT_TISSUE,
+    Window { center: 30.0, width: 150.0 },
+    Window { center: -600.0, width: 1500.0 },
+    Window { center: 400.0, width: 1800.0 },
+];
 
 fn ui_colour(c: [u8; 3]) -> Color {
     Color::from_rgb_u8(c[0], c[1], c[2])
@@ -59,8 +70,9 @@ struct View {
     slice: usize,
     window: Window,
     marking: bool,
-    /// marked lesions, mm in the current scan
-    lesions: Vec<[f64; 3]>,
+    lesions: Vec<Lesion>,
+    rulers: Vec<Ruler>,
+    measuring: bool,
     track: Option<Track>,
     /// what a running track job is doing
     tracking: Option<String>,
@@ -161,7 +173,7 @@ fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize, outlines
             Some(Marker {
                 x,
                 y,
-                label: (i + 1).to_string().into(),
+                label: i.to_string().into(),
                 colour: ui_colour(colour(*i)),
                 near: away <= 1.0,
                 ring: drawn.is_none(),
@@ -193,36 +205,44 @@ fn show(ui: &AppWindow, view: &View) {
         Some(track) => track
             .lesions
             .iter()
-            .enumerate()
-            .filter_map(|(i, lesion)| Some((i, lesion.at(current_date)?.outline.as_ref()?)))
+            .filter_map(|lesion| Some((lesion.id, lesion.at(current_date)?.outline.as_ref()?)))
             .collect(),
         None => vec![],
     };
     for (i, outline) in &outlines {
         paint(&mut rgba, current, outline, view.slice, colour(*i));
     }
-    let points: Vec<(usize, [f64; 3])> = view.lesions.iter().copied().enumerate().collect();
+    let points: Vec<(usize, [f64; 3])> = view.lesions.iter().map(|l| (l.id, l.point)).collect();
     ui.set_slice(image(&rgba, current));
     ui.set_image_width(columns as i32);
     ui.set_image_height(rows as i32);
     ui.set_markers(markers(current, &points, view.slice, &outlines));
+    let rulers = view
+        .rulers
+        .iter()
+        .filter(|r| r.slice == view.slice)
+        .map(|r| RulerLine { x1: r.a[0], y1: r.a[1], x2: r.b[0], y2: r.b[1], label: format!("{:.1} mm", r.mm).into() })
+        .collect();
+    ui.set_rulers(model(rulers));
+    ui.set_preset(PRESETS.iter().position(|p| *p == view.window).map_or(-1, |i| i as i32));
     ui.set_slice_text(slice_text(view.slice, slices).into());
     ui.set_window_text(format!("W {:.0}  L {:.0}", view.window.width, view.window.center).into());
 
     match &view.check {
         Some(check) => {
             let (Some(native), Some(slice)) = (view.natives.get(&check.series_uid), check.slice) else { return };
-            let Some(m) = view.track.as_ref().map(|t| &t.lesions[check.lesion].measurements[check.row]) else { return };
+            let Some(lesion) = view.track.as_ref().map(|t| &t.lesions[check.lesion]) else { return };
+            let (id, m) = (lesion.id, &lesion.measurements[check.row]);
             let mut rgba = native.render(slice, view.window);
             if let Some(outline) = &m.outline {
-                paint(&mut rgba, native, outline, slice, colour(check.lesion));
+                paint(&mut rgba, native, outline, slice, colour(id));
             }
             let [slices, rows, columns] = native.geometry.shape;
-            let point: Vec<(usize, [f64; 3])> = m.point.map(|p| (check.lesion, p)).into_iter().collect();
+            let point: Vec<(usize, [f64; 3])> = m.point.map(|p| (id, p)).into_iter().collect();
             ui.set_prior_slice(image(&rgba, native));
             ui.set_prior_width(columns as i32);
             ui.set_prior_height(rows as i32);
-            let outline: Vec<(usize, &Outline)> = m.outline.iter().map(|o| (check.lesion, o)).collect();
+            let outline: Vec<(usize, &Outline)> = m.outline.iter().map(|o| (id, o)).collect();
             ui.set_prior_markers(markers(native, &point, slice, &outline));
             ui.set_prior_slice_text(slice_text(slice, slices).into());
         }
@@ -258,6 +278,7 @@ fn panel(ui: &AppWindow, view: &View) {
     ui.set_lesion_count(marked as i32);
     ui.set_can_track(marked > 0 && priors > 0 && view.tracking.is_none() && view.current.is_some());
     ui.set_can_copy(view.track.is_some() && view.tracking.is_none());
+    ui.set_can_edit(view.tracking.is_none());
     ui.set_track_label(
         match &view.tracking {
             Some(stage) => format!("Tracking… {stage}"),
@@ -277,10 +298,12 @@ fn panel(ui: &AppWindow, view: &View) {
             }
             .into(),
         );
-        let cards = (0..marked)
-            .map(|i| LesionCard {
-                title: format!("Lesion {}", i + 1).into(),
-                colour: ui_colour(colour(i)),
+        let cards = view
+            .lesions
+            .iter()
+            .map(|l| LesionCard {
+                title: format!("Lesion {}", l.id).into(),
+                colour: ui_colour(colour(l.id)),
                 latest: "".into(),
                 change: "".into(),
                 rows: model(vec![]),
@@ -309,7 +332,8 @@ fn panel(ui: &AppWindow, view: &View) {
 
     let mut lines = vec![];
     let mut dots = vec![];
-    for (i, lesion) in track.lesions.iter().enumerate() {
+    for lesion in &track.lesions {
+        let i = lesion.id;
         let seen: Vec<&Measurement> = lesion.measurements.iter().filter(|m| m.seen).collect();
         let commands: Vec<String> = seen
             .iter()
@@ -345,8 +369,7 @@ fn panel(ui: &AppWindow, view: &View) {
     let cards = track
         .lesions
         .iter()
-        .enumerate()
-        .map(|(i, lesion)| {
+        .map(|lesion| {
             let first = lesion.first_seen();
             let last = lesion.measurements.iter().rev().find(|m| m.seen);
             let rows = lesion
@@ -371,7 +394,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 .collect();
             LesionCard {
                 title: format!("Lesion {}", lesion.id).into(),
-                colour: ui_colour(colour(i)),
+                colour: ui_colour(colour(lesion.id)),
                 latest: last.map(|m| format!("{:.1} mm", m.long_axis_mm)).unwrap_or("not seen".into()).into(),
                 change: match (first, last) {
                     (Some(f), Some(l)) if f.date != l.date => change(f.long_axis_mm, l.long_axis_mm).into(),
@@ -511,6 +534,8 @@ fn close_compare(ui: &AppWindow, view: &mut View) {
 /// Forget the lesions and anything measured from them.
 fn reset_lesions(ui: &AppWindow, view: &mut View) {
     view.lesions.clear();
+    view.measuring = false;
+    ui.set_measuring(false);
     view.track = None;
     view.tracking = None;
     view.generation += 1;
@@ -519,6 +544,43 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
     if view.check.is_some() {
         leave_check(ui, view);
     }
+}
+
+/// Keep the open patient's work for next time.
+fn persist(ui: &AppWindow, view: &View) {
+    let Some(current) = view.patient.first() else { return };
+    let saved = store::Saved {
+        lesions: view.lesions.clone(),
+        rulers: view.rulers.clone(),
+        series: view.patient.iter().map(|s| s.series_uid.clone()).collect(),
+        track: view.track.clone(),
+    };
+    if let Err(e) = store::save(&current.patient_id, &saved) {
+        ui.set_status(format!("Could not save this patient's lesions: {e}").into());
+    }
+}
+
+/// What was marked and measured last time, if the scans are the same.
+fn restore(view: &mut View) -> Option<String> {
+    let saved = store::load(&view.patient.first()?.patient_id)?;
+    let series: Vec<String> = view.patient.iter().map(|s| s.series_uid.clone()).collect();
+    view.lesions = saved.lesions;
+    let same = saved.series == series;
+    if same {
+        view.rulers = saved.rulers;
+        view.track = saved.track;
+    }
+    let what = match (view.lesions.len(), view.rulers.len()) {
+        (0, 0) => return None,
+        (l, 0) => plural(l, "lesion"),
+        (0, r) => plural(r, "ruler"),
+        (l, r) => format!("{} and {}", plural(l, "lesion"), plural(r, "ruler")),
+    };
+    Some(match (same, &view.track) {
+        (true, Some(_)) => format!("Restored {what} and the last tracking result."),
+        (true, None) => format!("Restored {what}."),
+        (false, _) => format!("Restored {what}. The scans have changed since, so track again."),
+    })
 }
 
 fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>) {
@@ -535,15 +597,24 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     view.compare = None;
     view.prior = None;
     view.natives.clear();
+    view.rulers.clear();
     reset_lesions(ui, view);
+    let restored = restore(view);
     show_scans(ui, view);
+    ui.set_view_zoom(1.0);
+    ui.set_view_u(0.5);
+    ui.set_view_v(0.5);
     ui.set_slice(Image::default());
     ui.set_markers(model(vec![]));
     ui.set_slice_text("".into());
     ui.set_window_text("".into());
     ui.set_date(pretty_date(&current.study_date).into());
     ui.set_message("Loading…".into());
-    ui.set_status("".into());
+    ui.set_status(
+        restored
+            .unwrap_or("Wheel: slices. Ctrl+wheel: zoom. Drag: pan. Right-drag: window. Double-click: fit.".into())
+            .into(),
+    );
 
     spawn(send, &ui.as_weak(), move |deliver| {
         let result = service::volume(&current.study_uid, &current.series_uid);
@@ -611,6 +682,8 @@ fn main() -> anyhow::Result<()> {
         window: Window::SOFT_TISSUE,
         marking: false,
         lesions: vec![],
+        rulers: vec![],
+        measuring: false,
         track: None,
         tracking: None,
         generation: 0,
@@ -668,7 +741,10 @@ fn main() -> anyhow::Result<()> {
     ui.on_toggle_marking(move || {
         let mut view = state.borrow_mut();
         view.marking = !view.marking;
-        weak.unwrap().set_marking(view.marking);
+        view.measuring &= !view.marking;
+        let ui = weak.unwrap();
+        ui.set_marking(view.marking);
+        ui.set_measuring(view.measuring);
     });
 
     let weak = ui.as_weak();
@@ -684,7 +760,8 @@ fn main() -> anyhow::Result<()> {
         }
         let (row, column) = current.geometry.flip(row, column);
         let point = current.geometry.to_patient([view.slice as f64, row, column]);
-        view.lesions.push(point);
+        let id = view.lesions.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        view.lesions.push(Lesion { id, point });
         // a new lesion makes any result, finished or running, out of date
         view.track = None;
         view.tracking = None;
@@ -692,7 +769,8 @@ fn main() -> anyhow::Result<()> {
         if view.check.is_some() {
             leave_check(&ui, &mut view);
         }
-        ui.set_status(format!("Lesion {} marked on slice {}.", view.lesions.len(), slices - view.slice).into());
+        ui.set_status(format!("Lesion {id} marked on slice {}.", slices - view.slice).into());
+        persist(&ui, &view);
         show(&ui, &view);
         panel(&ui, &view);
     });
@@ -704,8 +782,98 @@ fn main() -> anyhow::Result<()> {
         let mut view = state.borrow_mut();
         reset_lesions(&ui, &mut view);
         ui.set_status("".into());
+        persist(&ui, &view);
         show(&ui, &view);
         panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_delete_lesion(move |c| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let c = c as usize;
+        if view.tracking.is_some() || c >= view.lesions.len() {
+            return;
+        }
+        let gone = view.lesions.remove(c);
+        let mut emptied = false;
+        if let Some(track) = view.track.as_mut() {
+            track.lesions.retain(|l| l.id != gone.id);
+            emptied = track.lesions.is_empty();
+        }
+        if emptied {
+            view.track = None;
+        }
+        match view.check.as_ref().map(|k| k.lesion) {
+            Some(k) if k == c => leave_check(&ui, &mut view),
+            Some(k) if k > c => view.check.as_mut().unwrap().lesion -= 1,
+            _ => {}
+        }
+        ui.set_status(format!("Lesion {} deleted. The others keep their numbers.", gone.id).into());
+        persist(&ui, &view);
+        show(&ui, &view);
+        panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_toggle_measuring(move || {
+        let mut view = state.borrow_mut();
+        view.measuring = !view.measuring;
+        view.marking &= !view.measuring;
+        let ui = weak.unwrap();
+        ui.set_measuring(view.measuring);
+        ui.set_marking(view.marking);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_measured(move |x1, y1, x2, y2| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(current) = &view.current else { return };
+        // flipping doesn't change a length
+        let [_, row_mm, column_mm] = current.geometry.spacing;
+        let mm = (((x2 - x1) as f64 * column_mm).powi(2) + ((y2 - y1) as f64 * row_mm).powi(2)).sqrt();
+        let slice = view.slice;
+        view.rulers.push(Ruler { slice, a: [x1, y1], b: [x2, y2], mm });
+        ui.set_status(format!("{mm:.1} mm. Delete removes the last ruler on this slice.").into());
+        persist(&ui, &view);
+        show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_delete_ruler(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let slice = view.slice;
+        let Some(last) = view.rulers.iter().rposition(|r| r.slice == slice) else { return };
+        view.rulers.remove(last);
+        ui.set_status("Ruler deleted.".into());
+        persist(&ui, &view);
+        show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_pick_preset(move |i| {
+        let mut view = state.borrow_mut();
+        let Some(window) = PRESETS.get(i as usize) else { return };
+        view.window = *window;
+        show(&weak.unwrap(), &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_stop_tools(move || {
+        let mut view = state.borrow_mut();
+        view.marking = false;
+        view.measuring = false;
+        let ui = weak.unwrap();
+        ui.set_marking(false);
+        ui.set_measuring(false);
     });
 
     // Loading happens on other threads, so the window never freezes.
@@ -725,7 +893,7 @@ fn main() -> anyhow::Result<()> {
         view.marking = false;
         ui.set_marking(false);
         let generation = view.generation;
-        let (current, priors, points) = (view.patient[0].clone(), view.patient[1..].to_vec(), view.lesions.clone());
+        let (current, priors, points) = (view.patient[0].clone(), view.patient[1..].to_vec(), view.lesions.iter().map(|l| l.point).collect::<Vec<_>>());
         ui.set_status("Tracking. Each earlier scan not yet aligned takes 1-2 minutes.".into());
         panel(&ui, &view);
         spawn(&sender, &ui.as_weak(), move |deliver| {
@@ -909,7 +1077,11 @@ fn main() -> anyhow::Result<()> {
                     }
                     view.tracking = None;
                     match result {
-                        Ok(track) => {
+                        Ok(mut track) => {
+                            // the service numbers them in order; ours may have gaps
+                            for (tracked, lesion) in track.lesions.iter_mut().zip(&view.lesions) {
+                                tracked.id = lesion.id;
+                            }
                             let seen_now = track.lesions.iter().filter(|l| l.at(&view.patient[0].study_date).is_some()).count();
                             ui.set_status(
                                 format!(
@@ -921,6 +1093,7 @@ fn main() -> anyhow::Result<()> {
                                 .into(),
                             );
                             view.track = Some(track);
+                            persist(&ui, &view);
                         }
                         Err(error) => ui.set_status(format!("Tracking failed: {error}").into()),
                     }

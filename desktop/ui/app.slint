@@ -1,12 +1,12 @@
 import { AboutSlint, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TitleBar } from "title-bar.slint";
-import { Viewport, Marker } from "viewport.slint";
+import { Viewport, Marker, RulerLine } from "viewport.slint";
 import { Rail, RailItem } from "rail.slint";
 import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
 
 export { RailItem } from "rail.slint";
-export { Marker } from "viewport.slint";
+export { Marker, RulerLine } from "viewport.slint";
 export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
 
 component Button inherits Rectangle {
@@ -95,6 +95,14 @@ export component AppWindow inherits Window {
 
     in property <string> status;
     in property <bool> can-copy;
+    in property <bool> can-edit: true;
+    in property <bool> measuring;
+    in property <[RulerLine]> rulers;
+    // which window preset is on, -1 for none
+    in property <int> preset: -1;
+    in-out property <float> view-zoom: 1;
+    in-out property <float> view-u: 0.5;
+    in-out property <float> view-v: 0.5;
     in property <string> version;
     property <bool> about-open;
 
@@ -120,6 +128,39 @@ export component AppWindow inherits Window {
     callback track();
     callback check(int, int);
     callback copy-summary();
+    callback delete-lesion(int);
+    callback toggle-measuring();
+    callback measured(float, float, float, float);
+    callback delete-ruler();
+    callback pick-preset(int);
+    callback stop-tools();
+
+    forward-focus: keys;
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(e) => {
+            if !root.patient-open {
+                return reject;
+            }
+            if e.text == Key.UpArrow { root.scroll(0, -1); return accept; }
+            if e.text == Key.DownArrow { root.scroll(0, 1); return accept; }
+            if e.text == Key.PageUp { root.scroll(0, -10); return accept; }
+            if e.text == Key.PageDown { root.scroll(0, 10); return accept; }
+            if e.text == "1" { root.pick-preset(0); return accept; }
+            if e.text == "2" { root.pick-preset(1); return accept; }
+            if e.text == "3" { root.pick-preset(2); return accept; }
+            if e.text == "4" { root.pick-preset(3); return accept; }
+            if e.text == "+" || e.text == "=" { current.zoom-at(1.3225, current.width / 2, current.height / 2); return accept; }
+            if e.text == "-" { current.zoom-at(1 / 1.3225, current.width / 2, current.height / 2); return accept; }
+            if e.text == "0" || e.text == "f" { current.fit-view(); return accept; }
+            if e.text == "m" { root.toggle-measuring(); return accept; }
+            if e.text == "l" { root.toggle-marking(); return accept; }
+            if e.text == Key.Escape { root.stop-tools(); return accept; }
+            if e.text == Key.Delete || e.text == Key.Backspace { root.delete-ruler(); return accept; }
+            reject
+        }
 
     VerticalLayout {
         TitleBar {
@@ -162,10 +203,15 @@ export component AppWindow inherits Window {
                             clicked => { root.toggle-marking(); }
                         }
                         Button {
-                            text: "Clear lesions";
-                            enabled: root.lesion-count > 0;
-                            clicked => { root.clear-lesions(); }
+                            text: "Measure";
+                            active: root.measuring;
+                            clicked => { root.toggle-measuring(); }
                         }
+                        Rectangle { width: 10px; }
+                        Button { text: "Soft"; active: root.preset == 0; clicked => { root.pick-preset(0); } }
+                        Button { text: "Liver"; active: root.preset == 1; clicked => { root.pick-preset(1); } }
+                        Button { text: "Lung"; active: root.preset == 2; clicked => { root.pick-preset(2); } }
+                        Button { text: "Bone"; active: root.preset == 3; clicked => { root.pick-preset(3); } }
                         Rectangle { horizontal-stretch: 1; }
                         Button {
                             text: "Copy summary";
@@ -185,7 +231,13 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     spacing: 2px;
 
-                    Viewport {
+                    current := Viewport {
+                        zoom <=> root.view-zoom;
+                        centre-u <=> root.view-u;
+                        centre-v <=> root.view-v;
+                        rulers: root.rulers;
+                        measuring: root.measuring;
+                        measured(x1, y1, x2, y2) => { root.measured(x1, y1, x2, y2); }
                         title: root.patient-open ? "Current" : "";
                         slice: root.slice;
                         image-width: root.image-width;
@@ -202,6 +254,9 @@ export component AppWindow inherits Window {
                     }
 
                     if root.comparing: Viewport {
+                        zoom <=> root.view-zoom;
+                        centre-u <=> root.view-u;
+                        centre-v <=> root.view-v;
                         title: root.prior-title;
                         slice: root.prior-slice;
                         image-width: root.prior-width;
@@ -228,7 +283,10 @@ export component AppWindow inherits Window {
                 sums: root.sums;
                 sum-title: root.sum-title;
                 later: root.later;
+                can-edit: root.can-edit;
                 check(c, r) => { root.check(c, r); }
+                delete(c) => { root.delete-lesion(c); }
+                clear => { root.clear-lesions(); }
             }
         }
 
@@ -250,6 +308,8 @@ export component AppWindow inherits Window {
                 font-size: 12px;
             }
         }
+    }
+
     }
 
     if root.about-open: Rectangle {

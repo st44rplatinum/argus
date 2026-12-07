@@ -62,7 +62,11 @@ export component LesionPanel inherits Rectangle {
     in property <[SumRow]> sums;
     in property <string> sum-title;
     in property <[string]> later;
+    // not while tracking runs
+    in property <bool> can-edit: true;
     callback check(int, int);
+    callback delete(int);
+    callback clear();
 
     background: Theme.surface;
 
@@ -74,7 +78,15 @@ export component LesionPanel inherits Rectangle {
             padding: 14px;
             spacing: 8px;
 
-            Heading { text: "LESIONS OVER TIME"; }
+            HorizontalLayout {
+                Heading { text: "LESIONS OVER TIME"; horizontal-stretch: 1; }
+                if root.cards.length > 0 && root.can-edit: Text {
+                    text: "Clear all";
+                    color: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+                    font-size: 11px;
+                    clear-touch := TouchArea { clicked => { root.clear(); } }
+                }
+            }
 
             if root.hint != "": Text {
                 text: root.hint;
@@ -139,6 +151,21 @@ export component LesionPanel inherits Rectangle {
                     Small { text: card.title; font-weight: 600; horizontal-stretch: 1; }
                     Small { text: card.latest; }
                     Small { text: card.change; width: 48px; horizontal-alignment: right; }
+                    Rectangle {
+                        width: 20px;
+                        border-radius: 3px;
+                        background: delete-touch.has-hover && root.can-edit ? Theme.surface-hover : transparent;
+                        delete-touch := TouchArea {
+                            enabled: root.can-edit;
+                            clicked => { root.delete(c); }
+                        }
+                        Small {
+                            text: "×";
+                            font-size: 15px;
+                            color: delete-touch.has-hover ? #f87171 : Theme.text-secondary;
+                            visible: root.can-edit;
+                        }
+                    }
                 }
 
                 for row[r] in card.rows: Rectangle {

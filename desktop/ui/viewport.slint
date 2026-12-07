@@ -15,40 +15,102 @@ export struct Marker {
     ring: bool,
 }
 
+/// A distance, in image pixels.
+export struct RulerLine {
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    label: string,
+}
+
+// Zoom around the cursor, drag to pan and the distance ruler follow eov's
+// viewport (MIT, see LICENSE-eov-MIT).
 export component Viewport inherits Rectangle {
     in property <image> slice;
     in property <int> image-width;
     in property <int> image-height;
     in property <[Marker]> markers;
+    in property <[RulerLine]> rulers;
     in property <bool> marking;
+    in property <bool> measuring;
     in property <string> title;
     in property <string> date;
     in property <string> slice-text;
     in property <string> window-text;
     in property <string> note;
     in property <string> message;
+    // shared by both viewports: how far in, and which point of the image
+    // (0 to 1 across and down) sits in the middle
+    in-out property <float> zoom: 1;
+    in-out property <float> centre-u: 0.5;
+    in-out property <float> centre-v: 0.5;
     callback scroll(int);
     callback adjust-window(float, float);
     // a click on the image, in image pixels
     callback mark(float, float);
+    callback measured(float, float, float, float);
 
-    // where image-fit: contain puts the image
-    property <float> scale: root.image-width > 0 ? min(root.width / 1px / root.image-width, root.height / 1px / root.image-height) : 1;
-    property <length> ox: (root.width - root.image-width * root.scale * 1px) / 2;
-    property <length> oy: (root.height - root.image-height * root.scale * 1px) / 2;
+    // eov's wheel step
+    property <float> zoom-step: 1.3225;
+    property <float> fit: root.image-width > 0 ? min(root.width / 1px / root.image-width, root.height / 1px / root.image-height) : 1;
+    property <float> scale: root.fit * root.zoom;
+    property <length> ox: root.width / 2 - root.centre-u * root.image-width * root.scale * 1px;
+    property <length> oy: root.height / 2 - root.centre-v * root.image-height * root.scale * 1px;
 
     property <bool> adjusting;
+    property <bool> panning;
+    property <bool> drawing;
     property <length> last-x;
     property <length> last-y;
+    // the ruler being drawn, image pixels
+    property <float> ax;
+    property <float> ay;
+    property <float> bx;
+    property <float> by;
+
+    function image-x(x: length) -> float {
+        return (x - root.ox) / 1px / root.scale;
+    }
+    function image-y(y: length) -> float {
+        return (y - root.oy) / 1px / root.scale;
+    }
+    function screen-x(x: float) -> float {
+        return root.ox / 1px + x * root.scale;
+    }
+    function screen-y(y: float) -> float {
+        return root.oy / 1px + y * root.scale;
+    }
+
+    // zoom by `factor`, keeping the image point under (x, y) where it is
+    public function zoom-at(factor: float, x: length, y: length) {
+        if root.image-width == 0 {
+            return;
+        }
+        let px = root.image-x(x);
+        let py = root.image-y(y);
+        root.zoom = clamp(root.zoom * factor, 0.5, 20);
+        let s = root.fit * root.zoom;
+        root.centre-u = (px + (root.width / 2 - x) / 1px / s) / root.image-width;
+        root.centre-v = (py + (root.height / 2 - y) / 1px / s) / root.image-height;
+    }
+
+    public function fit-view() {
+        root.zoom = 1;
+        root.centre-u = 0.5;
+        root.centre-v = 0.5;
+    }
 
     background: black;
     clip: true;
 
     Image {
-        width: 100%;
-        height: 100%;
+        x: root.ox;
+        y: root.oy;
+        width: root.image-width * root.scale * 1px;
+        height: root.image-height * root.scale * 1px;
         source: root.slice;
-        image-fit: contain;
+        image-fit: fill;
     }
 
     // a ring, so the lesion under it stays visible
@@ -72,25 +134,93 @@ export component Viewport inherits Rectangle {
         }
     }
 
+    for r in root.rulers: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        Path {
+            width: root.width;
+            height: root.height;
+            viewbox-width: root.width / 1px;
+            viewbox-height: root.height / 1px;
+            stroke: Theme.warning;
+            stroke-width: 1.5px;
+            commands: "M " + root.screen-x(r.x1) + " " + root.screen-y(r.y1) + " L " + root.screen-x(r.x2) + " " + root.screen-y(r.y2);
+        }
+        Text {
+            x: (max(root.screen-x(r.x1), root.screen-x(r.x2)) + 6) * 1px;
+            y: ((root.screen-y(r.y1) + root.screen-y(r.y2)) / 2) * 1px - self.height / 2;
+            text: r.label;
+            color: Theme.warning;
+            font-size: 12px;
+            font-weight: 600;
+        }
+    }
+
+    if root.drawing: Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        stroke: Theme.warning;
+        stroke-width: 1.5px;
+        commands: "M " + root.screen-x(root.ax) + " " + root.screen-y(root.ay) + " L " + root.screen-x(root.bx) + " " + root.screen-y(root.by);
+    }
+
     touch := TouchArea {
-        mouse-cursor: root.marking ? MouseCursor.crosshair : MouseCursor.default;
+        mouse-cursor: root.marking || root.measuring ? MouseCursor.crosshair : root.panning ? MouseCursor.grabbing : MouseCursor.default;
         scroll-event(e) => {
             if e.delta-y != 0 {
-                root.scroll(e.delta-y > 0 ? -1 : 1);
+                if e.modifiers.control {
+                    root.zoom-at(e.delta-y > 0 ? root.zoom-step : 1 / root.zoom-step, self.mouse-x, self.mouse-y);
+                } else {
+                    root.scroll(e.delta-y > 0 ? -1 : 1);
+                }
             }
             accept
         }
+        double-clicked => {
+            if !root.marking && !root.measuring {
+                root.fit-view();
+            }
+        }
         pointer-event(e) => {
-            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down && root.marking {
-                root.mark((self.mouse-x - root.ox) / 1px / root.scale, (self.mouse-y - root.oy) / 1px / root.scale);
-            } else if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
-                root.adjusting = true;
+            if e.kind == PointerEventKind.down {
                 root.last-x = self.mouse-x;
                 root.last-y = self.mouse-y;
+                if e.button == PointerEventButton.left && root.marking {
+                    root.mark(root.image-x(self.mouse-x), root.image-y(self.mouse-y));
+                } else if e.button == PointerEventButton.left && root.measuring {
+                    root.drawing = true;
+                    root.ax = root.image-x(self.mouse-x);
+                    root.ay = root.image-y(self.mouse-y);
+                    root.bx = root.ax;
+                    root.by = root.ay;
+                } else if e.button == PointerEventButton.left || e.button == PointerEventButton.middle {
+                    root.panning = true;
+                } else if e.button == PointerEventButton.right {
+                    root.adjusting = true;
+                }
             } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                // a click, not a drag, leaves no ruler
+                if root.drawing && abs(root.bx - root.ax) * root.scale + abs(root.by - root.ay) * root.scale > 4 {
+                    root.measured(root.ax, root.ay, root.bx, root.by);
+                }
+                root.drawing = false;
+                root.panning = false;
                 root.adjusting = false;
-            } else if e.kind == PointerEventKind.move && root.adjusting {
-                root.adjust-window((self.mouse-x - root.last-x) / 1px, (self.mouse-y - root.last-y) / 1px);
+            } else if e.kind == PointerEventKind.move {
+                if root.drawing {
+                    root.bx = root.image-x(self.mouse-x);
+                    root.by = root.image-y(self.mouse-y);
+                } else if root.panning && root.image-width > 0 {
+                    root.centre-u -= (self.mouse-x - root.last-x) / 1px / root.scale / root.image-width;
+                    root.centre-v -= (self.mouse-y - root.last-y) / 1px / root.scale / root.image-height;
+                } else if root.adjusting {
+                    root.adjust-window((self.mouse-x - root.last-x) / 1px, (self.mouse-y - root.last-y) / 1px);
+                }
                 root.last-x = self.mouse-x;
                 root.last-y = self.mouse-y;
             }
@@ -104,6 +234,7 @@ export component Viewport inherits Rectangle {
     Label { x: parent.width - self.width - 12px; y: parent.height - self.height - 10px; text: root.note; color: Theme.accent; }
     Label { x: 12px; y: (parent.height - self.height) / 2; text: "R"; color: Theme.text-secondary; visible: root.slice-text != ""; }
     Label { x: parent.width - self.width - 12px; y: (parent.height - self.height) / 2; text: "L"; color: Theme.text-secondary; visible: root.slice-text != ""; }
+    Label { x: (parent.width - self.width) / 2; y: 10px; text: Math.round(root.zoom * 100) + "%"; color: Theme.text-secondary; visible: root.zoom != 1 && root.slice-text != ""; }
 
     Text {
         width: parent.width * 0.7;

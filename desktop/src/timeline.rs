@@ -1,20 +1,20 @@
 //! A tracking result, and the sum of long axes the way Timeline.tsx does it.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub dates: Vec<String>,
     pub lesions: Vec<Tracked>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tracked {
     pub id: usize,
     pub measurements: Vec<Measurement>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Measurement {
     pub date: String,
     pub seen: bool,
@@ -32,7 +32,7 @@ pub struct Measurement {
 }
 
 /// What grew, in that scan's own voxels.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outline {
     pub slice: usize,
     pub edge: Vec<[usize; 2]>,
