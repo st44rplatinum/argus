@@ -18,6 +18,9 @@ for the models.
   every earlier one: sizes, a chart, and the sum of long axes.
 - **Anomaly detection** (research): find planted liver lesions three ways and
   compare them honestly.
+- **Desktop app**: lesion tracking in its own window, started with one
+  double-click. Each measurement shows the outline it came from, and the
+  results copy as a summary for the report.
 
 ![Similar cases](screenshots/viewer-similar.png)
 
@@ -97,6 +100,19 @@ Tests:
 ./.venv/Scripts/python.exe -m pytest services/ai
 ```
 
+Desktop app (needs Rust). It starts Orthanc and the AI service itself and
+stops them when it closes; their logs go to `.tooling/logs`.
+
+```powershell
+cd desktop; cargo build --release; cd ..
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/make_shortcut.ps1
+```
+
+Then double-click Argus on the desktop.
+
 ## Known gaps
 
 - Follow-ups and anomaly lesions are synthetic; no real longitudinal pairs yet.
@@ -116,3 +132,5 @@ Tests:
 - Segmentation and contrast phase: [TotalSegmentator](https://github.com/wasserth/TotalSegmentator).
 - Image features: [DINOv2](https://github.com/facebookresearch/dinov2) via timm.
 - Viewer: [OHIF](https://github.com/OHIF/Viewers) and Cornerstone3D. PACS: [Orthanc](https://www.orthanc-server.com/).
+- Desktop window: [Slint](https://slint.dev) under its royalty-free licence,
+  with code from eov by Thomas Havlik (MIT, `desktop/LICENSE-eov-MIT`).

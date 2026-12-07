@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod launch;
 mod service;
 mod space;
 mod timeline;
@@ -15,7 +16,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 use service::Scan;
-use timeline::{Measurement, Outline, Track, change};
+use timeline::{Measurement, Outline, Track, change, summary};
 use volume::{Volume, Window};
 
 slint::include_modules!();
@@ -73,6 +74,7 @@ struct View {
 /// What a loading thread sends back. Each carries what it was for, so an
 /// answer that arrives after the doctor moved on is dropped.
 enum Loaded {
+    Starting(String),
     Scans(anyhow::Result<Vec<Scan>>),
     Current(String, anyhow::Result<Volume>),
     PriorStage(String, String),
@@ -97,6 +99,16 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(windows)]
+fn copy(text: &str) -> anyhow::Result<()> {
+    clipboard_win::set_clipboard_string(&text.replace('\n', "\r\n")).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(not(windows))]
+fn copy(_: &str) -> anyhow::Result<()> {
+    anyhow::bail!("only on Windows for now")
 }
 
 /// Draw what grew, and its long axis, straight onto the slice's pixels.
@@ -245,10 +257,12 @@ fn panel(ui: &AppWindow, view: &View) {
     let priors = view.patient.len().saturating_sub(1);
     ui.set_lesion_count(marked as i32);
     ui.set_can_track(marked > 0 && priors > 0 && view.tracking.is_none() && view.current.is_some());
+    ui.set_can_copy(view.track.is_some() && view.tracking.is_none());
     ui.set_track_label(
         match &view.tracking {
             Some(stage) => format!("Tracking… {stage}"),
             None if priors == 0 => "No earlier scans".into(),
+            None if marked == 0 => "Track".into(),
             None => format!("Track {} through {}", plural(marked, "lesion"), plural(priors, "earlier scan")),
         }
         .into(),
@@ -836,8 +850,9 @@ fn main() -> anyhow::Result<()> {
                     show_patients(&ui, &view);
                     ui.set_message("Pick a patient on the left".into());
                 }
-                Loaded::Scans(Err(_)) => {
-                    ui.set_message("The Argus service is not running. Start it, then open Argus again.".into());
+                Loaded::Starting(stage) => ui.set_message(stage.into()),
+                Loaded::Scans(Err(e)) => {
+                    ui.set_message(format!("Argus could not start. {e:#}").into());
                 }
                 Loaded::Current(uid, result) => {
                     if current_uid.as_ref() != Some(&uid) {
@@ -941,11 +956,30 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_copy_summary(move || {
+        let ui = weak.unwrap();
+        let view = state.borrow();
+        let (Some(track), Some(current)) = (&view.track, view.patient.first()) else { return };
+        let text = summary(track, &current.patient_id, &current.study_date);
+        let status = match copy(&text) {
+            Ok(()) => "Summary copied. Paste it into the report and check each number against its outline.".to_string(),
+            Err(e) => format!("Could not copy the summary: {e}"),
+        };
+        ui.set_status(status.into());
+    });
+
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_message("Loading…".into());
     let weak = ui.as_weak();
-    spawn(&send, &weak, |deliver| deliver(Loaded::Scans(service::scans())));
+    spawn(&send, &weak, |deliver| {
+        let started = launch::ensure(|stage| deliver(Loaded::Starting(stage.into())));
+        deliver(Loaded::Scans(started.and_then(|()| service::scans())));
+    });
 
     ui.run()?;
+    launch::stop();
     Ok(())
 }
 

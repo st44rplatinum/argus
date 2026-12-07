@@ -140,11 +140,13 @@ name = "argus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clipboard-win",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+import { AboutSlint, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TitleBar } from "title-bar.slint";
 import { Viewport, Marker } from "viewport.slint";
@@ -39,6 +40,7 @@ component Button inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Argus";
+    icon: @image-url("../icons/argus.png");
     no-frame: true;
     resize-border-width: 5px;
     min-width: 1000px;
@@ -92,6 +94,14 @@ export component AppWindow inherits Window {
     in property <[string]> later;
 
     in property <string> status;
+    in property <bool> can-copy;
+    in property <string> version;
+    property <bool> about-open;
+
+    // the Slint logo comes in a light and a dark version
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
 
     callback drag();
     callback minimize();
@@ -109,6 +119,7 @@ export component AppWindow inherits Window {
     callback mark(float, float);
     callback track();
     callback check(int, int);
+    callback copy-summary();
 
     VerticalLayout {
         TitleBar {
@@ -116,6 +127,7 @@ export component AppWindow inherits Window {
             minimize => { root.minimize(); }
             maximize => { root.maximize(); }
             close => { root.close-window(); }
+            about => { root.about-open = true; }
         }
 
         HorizontalLayout {
@@ -155,6 +167,11 @@ export component AppWindow inherits Window {
                             clicked => { root.clear-lesions(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Copy summary";
+                            enabled: root.can-copy;
+                            clicked => { root.copy-summary(); }
+                        }
                         Button {
                             text: root.track-label;
                             primary: true;
@@ -231,6 +248,73 @@ export component AppWindow inherits Window {
                 text: "Research use only. Not for diagnosis.";
                 color: Theme.warning;
                 font-size: 12px;
+            }
+        }
+    }
+
+    if root.about-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000a0;
+
+        TouchArea {
+            clicked => { root.about-open = false; }
+        }
+
+        Rectangle {
+            width: 480px;
+            height: card.preferred-height;
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            // clicks on the card don't close it
+            TouchArea { }
+
+            card := VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Image {
+                        source: @image-url("../icons/argus.png");
+                        width: 36px;
+                        height: 36px;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Argus"; color: white; font-size: 20px; font-weight: 600; }
+                        Text { text: "Version " + root.version; color: Theme.text-secondary; font-size: 12px; }
+                    }
+                }
+                Text {
+                    text: "Follows lesions across a patient's CT scans. It lines up the earlier scans, carries each marked lesion into them and measures it in each scan's own pixels, showing the outline it measured. It guides; the radiologist decides.";
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Research use only. Not for diagnosis.";
+                    color: Theme.warning;
+                }
+                Text {
+                    text: "The window is built with Slint, under its royalty-free licence, and uses code from eov (MIT licence). Scans are kept in Orthanc, a separate program (GPL).";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                AboutSlint {
+                    height: 110px;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Close";
+                        clicked => { root.about-open = false; }
+                    }
+                }
             }
         }
     }

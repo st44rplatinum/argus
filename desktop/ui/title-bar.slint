@@ -32,6 +32,7 @@ export component TitleBar inherits Rectangle {
     callback minimize();
     callback maximize();
     callback close();
+    callback about();
 
     height: 40px;
     background: Theme.bar;
@@ -58,7 +59,15 @@ export component TitleBar inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 14px;
+        padding-left: 12px;
+        spacing: 8px;
+
+        Image {
+            source: @image-url("../icons/argus.png");
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+        }
 
         Text {
             text: "Argus";
@@ -70,6 +79,24 @@ export component TitleBar inherits Rectangle {
 
         Rectangle {
             horizontal-stretch: 1;
+        }
+
+        // the About screen, with Slint's attribution
+        Rectangle {
+            width: about-label.preferred-width + 24px;
+            background: about-touch.has-hover ? Theme.surface-hover : transparent;
+
+            about-touch := TouchArea {
+                clicked => {
+                    root.about();
+                }
+            }
+
+            about-label := Text {
+                text: "About";
+                color: Theme.text-secondary;
+                font-size: 12px;
+            }
         }
 
         WindowButton {

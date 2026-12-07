@@ -97,6 +97,77 @@ pub fn sums(track: &Track) -> Sums {
     Sums { baseline, targets: targets.len(), rows, later }
 }
 
+fn size(m: &Measurement) -> String {
+    format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm)
+}
+
+/// Plain text for the report. Facts only: whether that is a response or
+/// progression is the radiologist's call.
+pub fn summary(track: &Track, patient: &str, now: &str) -> String {
+    let date = |d: &str| crate::pretty_date(d);
+    let earlier: Vec<String> = track.dates.iter().filter(|d| *d != now).map(|d| date(d)).collect();
+    let mut lines = vec![if earlier.is_empty() {
+        format!("Lesion measurements, patient {patient}, scan of {}.", date(now))
+    } else {
+        format!("Lesion follow-up, patient {patient}. Scan of {} compared with {}.", date(now), earlier.join(", "))
+    }];
+
+    let s = sums(track);
+    let in_sum = |l: &Tracked| s.baseline.as_deref().is_some_and(|b| l.at(b).is_some());
+    for lesion in &track.lesions {
+        let first = lesion.first_seen();
+        let mut line = match (lesion.at(now), first) {
+            (Some(m), Some(f)) if f.date == now && earlier.is_empty() => format!("Lesion {}: {}.", lesion.id, size(m)),
+            (Some(m), Some(f)) if f.date == now => format!("Lesion {}: {}, not seen on earlier scans.", lesion.id, size(m)),
+            (Some(m), Some(f)) => format!(
+                "Lesion {}: {}, was {} on {} ({}).",
+                lesion.id,
+                size(m),
+                size(f),
+                date(&f.date),
+                change(tenth(f.long_axis_mm), tenth(m.long_axis_mm))
+            ),
+            (None, Some(f)) => format!("Lesion {}: not seen on this scan, {} on {}.", lesion.id, size(f), date(&f.date)),
+            (_, None) => format!("Lesion {}: not seen on any scan.", lesion.id),
+        };
+        if first.is_some_and(|f| f.date != now) && !in_sum(lesion) {
+            line.push_str(" Not in the sum: first seen after the baseline.");
+        }
+        lines.push(line);
+    }
+
+    let row = |d: &str| s.rows.iter().find(|r| r.date == d);
+    if let (Some(baseline), Some(today)) = (s.baseline.as_deref(), row(now)) {
+        let title = format!("Sum of long axes, {} at baseline", plural(s.targets));
+        let base = row(baseline).and_then(|r| r.mm);
+        // from the numbers as printed, so the arithmetic checks out
+        lines.push(match (today.mm.map(tenth), base.map(tenth)) {
+            (Some(mm), _) if baseline == now => format!("{title}: {mm:.1} mm."),
+            (Some(mm), Some(b)) => {
+                let mut line = format!("{title}: {mm:.1} mm, baseline {b:.1} mm on {} ({}, {:+.1} mm)", date(baseline), change(b, mm), mm - b);
+                // the smallest sum before this scan, which progression is measured from
+                let nadir = s.rows.iter().filter(|r| r.date != now).filter_map(|r| Some((tenth(r.mm?), &r.date))).min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((n, d)) = nadir.filter(|(_, d)| *d != baseline) {
+                    line.push_str(&format!("; smallest {n:.1} mm on {} ({}, {:+.1} mm)", date(d), change(n, mm), mm - n));
+                }
+                line + "."
+            }
+            _ => format!("{title}: none on this scan, {} of {} measured.", today.seen, s.targets),
+        });
+    }
+
+    lines.push("Measured by Argus, research software, not for diagnosis. Check each outline before using these numbers.".into());
+    lines.join("\n")
+}
+
+fn tenth(mm: f64) -> f64 {
+    (mm * 10.0).round() / 10.0
+}
+
+fn plural(n: usize) -> String {
+    format!("{n} lesion{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +218,42 @@ mod tests {
         assert_eq!(s.targets, 2);
         // lesion 2 is missing on the new baseline, so it joins later
         assert_eq!(s.later, vec![(2, "3".to_string())]);
+    }
+
+    #[test]
+    fn summary_compares_with_first_seen_and_baseline() {
+        let text = summary(&track(), "P1", "3");
+        assert!(text.starts_with("Lesion follow-up, patient P1. Scan of 3 compared with 1, 2."));
+        assert!(text.contains("Lesion 1: 20.0 × 0.0 mm, was 10.0 × 0.0 mm on 1 (+100%)."));
+        assert!(text.contains("Lesion 3: 9.0 × 0.0 mm, was 5.0 × 0.0 mm on 2 (+80%). Not in the sum"));
+        // the smallest sum is the baseline itself, so it isn't repeated
+        assert!(text.contains("Sum of long axes, 2 lesions at baseline: 24.0 mm, baseline 18.0 mm on 1 (+33%, +6.0 mm)."));
+    }
+
+    #[test]
+    fn summary_differences_match_the_printed_sums() {
+        let mut t = track();
+        t.lesions[0].measurements[0] = seen("1", 12.34);
+        t.lesions[0].measurements[2] = seen("3", 19.96);
+        // 20.0 + 4.0 - (12.3 + 8.0) reads 3.7, though 23.96 - 20.34 is 3.62
+        assert!(summary(&t, "P1", "3").contains("24.0 mm, baseline 20.3 mm on 1 (+18%, +3.7 mm)"));
+    }
+
+    #[test]
+    fn summary_names_the_smallest_sum() {
+        let mut t = track();
+        t.lesions[1].measurements[1] = seen("2", 2.0);
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("; smallest 14.0 mm on 2 (+71%, +10.0 mm)."));
+    }
+
+    #[test]
+    fn summary_without_a_sum_says_why() {
+        let mut t = track();
+        t.lesions[1].measurements[2] = missing("3");
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("Lesion 2: not seen on this scan, 8.0 × 0.0 mm on 1."));
+        assert!(text.contains("Sum of long axes, 2 lesions at baseline: none on this scan, 1 of 2 measured."));
     }
 
     #[test]
