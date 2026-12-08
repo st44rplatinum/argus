@@ -2,12 +2,19 @@
 # Orthanc and the test cases. Installs per user, no admin rights needed.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1 -Cases TL-s0012,FU-s0012,TS-s0011
+#
+# Only the patients in -Cases go in, as their original scans, which keeps it
+# small enough to send.
 #
 # Needs Rust, Inno Setup, Python's embeddable zip (python.org) in .tooling\ or
 # the repo root, and Orthanc's two files in .tooling\orthanc. -StageOnly stops
 # at the build\Argus folder, which runs as it is.
 
-param([switch]$StageOnly)
+param(
+    [string[]]$Cases = @("TL-s0012", "FU-s0012"),
+    [switch]$StageOnly
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $stage = Join-Path $root "build\Argus"
@@ -34,9 +41,10 @@ if (-not $iscc -and -not $StageOnly) { throw "Inno Setup is not installed. Get i
 foreach ($f in "Orthanc.exe", "OrthancDicomWeb.dll") {
     if (-not (Test-Path (Join-Path $root ".tooling\orthanc\$f"))) { throw "Missing .tooling\orthanc\$f. Run scripts/run_orthanc.py once." }
 }
-# Orthanc must be closed, or its database is copied half written
-if ((New-Object Net.Sockets.TcpClient).ConnectAsync("127.0.0.1", 8042).Wait(300)) {
-    throw "Orthanc is running. Close Argus and Orthanc first."
+# a second Orthanc fills the installer's own database on this port
+$casePort = 8043
+if ((New-Object Net.Sockets.TcpClient).ConnectAsync("127.0.0.1", $casePort).Wait(300)) {
+    throw "Port $casePort is in use."
 }
 
 Write-Output "Building argus.exe"
@@ -59,13 +67,15 @@ Add-Content $pth "Lib\site-packages" -Encoding ascii
 
 $packages = Join-Path $python "Lib\site-packages"
 $pip = @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--target", $packages,
-    "--python-version", $pyVersion, "--platform", "win_amd64", "--implementation", "cp", "--only-binary=:all:")
+    "--python-version", $pyVersion, "--platform", "win_amd64", "--implementation", "cp", "--only-binary=:all:", "--no-compile")
 & $venv @pip -r (Join-Path $root "services\ai\requirements-desktop.txt")
 if ($LASTEXITCODE) { throw "pip install failed" }
 # highdicom without pyjpegls, which has no build for every Python yet; only
 # JPEG-LS compressed images need it. Its other needs come with the list above.
 & $venv @pip --no-deps "highdicom>=0.23"
 if ($LASTEXITCODE) { throw "pip install failed" }
+# the packages' own test suites, which nothing here runs
+Get-ChildItem $packages -Recurse -Directory -Filter tests | Remove-Item -Recurse -Force
 
 Write-Output "Copying Argus, the service and Orthanc"
 Copy-Item (Join-Path $root "desktop\target\release\argus.exe") $stage
@@ -85,21 +95,33 @@ The window uses Slint under its royalty-free licence: https://slint.dev
 The CT cases come from the TotalSegmentator dataset v2.0.1, CC BY 4.0.
 "@ | Set-Content (Join-Path $stage "licences\NOTICE.txt") -Encoding utf8
 
-# compiled now, so the first start doesn't do it
-& (Join-Path $python "python.exe") -m compileall -q -j 0 $packages (Join-Path $stage "services\ai\app") | Out-Null
+Write-Output "Test cases: $($Cases -join ', ')"
+$config = Join-Path $env:TEMP "argus-build-orthanc.json"
+@{
+    Name = "argus-build"; StorageDirectory = (Join-Path $stage "orthanc-db"); HttpPort = $casePort
+    HttpBindAddresses = @("127.0.0.1"); RemoteAccessAllowed = $false; AuthenticationEnabled = $false; DicomServerEnabled = $false
+} | ConvertTo-Json | Set-Content $config -Encoding ascii
+$orthanc = Start-Process (Join-Path $root ".tooling\orthanc\Orthanc.exe") -ArgumentList "`"$config`"" -WindowStyle Hidden -PassThru
+try {
+    $since = Get-Date
+    while (-not (New-Object Net.Sockets.TcpClient).ConnectAsync("127.0.0.1", $casePort).Wait(300)) {
+        if (((Get-Date) - $since).TotalSeconds -gt 60) { throw "The build's Orthanc did not start" }
+        Start-Sleep -Milliseconds 300
+    }
+    & $venv (Join-Path $root "scripts\pick_cases.py") --port $casePort @Cases
+    if ($LASTEXITCODE) { throw "picking the test cases failed" }
+} finally {
+    try { Invoke-RestMethod -Method Post "http://127.0.0.1:$casePort/tools/shutdown" | Out-Null } catch {}
+    if (-not $orthanc.WaitForExit(15000)) { $orthanc.Kill() }
+    Remove-Item $config -ErrorAction SilentlyContinue
+}
 
-$cases = Join-Path $root "orthanc-db"
 if ($StageOnly) {
-    # the installer packs the cases from where they are; only a folder meant
-    # to run needs its own copy. 11,000 small files: a few minutes.
-    Write-Output "Copying the test cases"
-    robocopy $cases (Join-Path $stage "orthanc-db") /E /MT:8 /R:2 /W:1 /NFL /NDL /NJH /NP
-    if ($LASTEXITCODE -ge 8) { throw "copying orthanc-db failed" }
     Write-Output "Staged: $stage"
     exit 0
 }
 
 Write-Output "Packing, which takes a while"
-& $iscc "/DSource=$stage" "/DCases=$cases" "/DVersion=$version" "/O$(Join-Path $root 'dist')" (Join-Path $root "installer\argus.iss")
+& $iscc "/DSource=$stage" "/DVersion=$version" "/O$(Join-Path $root 'dist')" (Join-Path $root "installer\argus.iss")
 if ($LASTEXITCODE) { throw "Inno Setup failed" }
 Write-Output "Done: $(Join-Path $root "dist\Argus-Setup-$version.exe")"
