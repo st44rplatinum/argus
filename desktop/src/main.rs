@@ -16,7 +16,7 @@ use std::thread;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
-use service::Scan;
+use service::{Contour, Measured, Scan};
 use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Track, change, summary};
 use volume::{Volume, Window};
@@ -45,6 +45,10 @@ const PRESETS: [Window; 4] = [
     Window { center: -600.0, width: 1500.0 },
     Window { center: 400.0, width: 1800.0 },
 ];
+
+// CTV and PTV as plain margins around the GTV, and their colours
+const MARGINS_MM: [f64; 2] = [10.0, 20.0];
+const MARGIN_COLOURS: [[u8; 3]; 2] = [[0xfd, 0xe0, 0x47], [0x67, 0xe8, 0xf9]];
 
 fn ui_colour(c: [u8; 3]) -> Color {
     Color::from_rgb_u8(c[0], c[1], c[2])
@@ -81,6 +85,13 @@ struct View {
     check: Option<Check>,
     /// earlier scans as stored, for Check
     natives: HashMap<String, Volume>,
+    /// each lesion measured on the current scan when marked, by lesion number
+    measured: HashMap<usize, Result<Measured, String>>,
+    /// the lesion just marked, whose size goes in the status bar
+    announce: Option<usize>,
+    margins: bool,
+    /// the mouse over each viewport, image pixels
+    probes: [Option<(f32, f32)>; 2],
 }
 
 /// What a loading thread sends back. Each carries what it was for, so an
@@ -94,6 +105,8 @@ enum Loaded {
     TrackStage(u64, String),
     Track(u64, anyhow::Result<Track>),
     Native(String, anyhow::Result<Volume>),
+    /// scan, lesion number, its point, and what was measured there
+    Measured(String, usize, [f64; 3], anyhow::Result<Measured>),
 }
 
 pub fn pretty_date(d: &str) -> String {
@@ -123,31 +136,87 @@ fn copy(_: &str) -> anyhow::Result<()> {
     anyhow::bail!("only on Windows for now")
 }
 
+/// Colour one pixel of the slice shown, given as a stored (row, column).
+fn put(rgba: &mut [u8], volume: &Volume, row: f64, column: f64, c: [u8; 3]) {
+    let [_, rows, columns] = volume.geometry.shape;
+    let (row, column) = volume.geometry.flip(row, column);
+    let (row, column) = (row.round(), column.round());
+    if row >= 0.0 && column >= 0.0 && (row as usize) < rows && (column as usize) < columns {
+        let i = (row as usize * columns + column as usize) * 4;
+        rgba[i..i + 3].copy_from_slice(&c);
+    }
+}
+
+fn paint_edge(rgba: &mut [u8], volume: &Volume, edge: &[[usize; 2]], c: [u8; 3]) {
+    for [row, column] in edge {
+        put(rgba, volume, *row as f64, *column as f64, c);
+    }
+}
+
 /// Draw what grew, and its long axis, straight onto the slice's pixels.
 fn paint(rgba: &mut [u8], volume: &Volume, outline: &Outline, slice: usize, c: [u8; 3]) {
     if outline.slice != slice {
         return;
     }
-    let [_, rows, columns] = volume.geometry.shape;
-    let mut put = |row: f64, column: f64, c: [u8; 3]| {
-        let (row, column) = volume.geometry.flip(row, column);
-        let (row, column) = (row.round(), column.round());
-        if row >= 0.0 && column >= 0.0 && (row as usize) < rows && (column as usize) < columns {
-            let i = (row as usize * columns + column as usize) * 4;
-            rgba[i..i + 3].copy_from_slice(&c);
-        }
-    };
-    for [row, column] in &outline.edge {
-        put(*row as f64, *column as f64, c);
-    }
+    paint_edge(rgba, volume, &outline.edge, c);
     if let [a, b] = outline.long_axis[..] {
         let (a, b) = ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64]);
         let steps = (b[0] - a[0]).abs().max((b[1] - a[1]).abs()).max(1.0);
         for s in 0..=steps as usize {
             let t = s as f64 / steps;
-            put(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, [255, 255, 255]);
+            put(rgba, volume, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, [255, 255, 255]);
         }
     }
+}
+
+/// The Hounsfield value under the mouse in a viewport, if it is on the image.
+fn probe_text(view: &View, which: usize) -> String {
+    let Some((x, y)) = view.probes[which] else { return String::new() };
+    let (volume, slice) = match (which, &view.check) {
+        (0, _) => (view.current.as_ref(), Some(view.slice)),
+        (_, Some(check)) => (view.natives.get(&check.series_uid), check.slice),
+        (_, None) => (view.prior.as_ref(), Some(view.slice)),
+    };
+    let (Some(volume), Some(slice)) = (volume, slice) else { return String::new() };
+    hu_at(volume, slice, x, y).map_or(String::new(), |hu| format!("{hu} HU"))
+}
+
+/// The value drawn at image pixel (x, y) of a slice as shown.
+fn hu_at(volume: &Volume, slice: usize, x: f32, y: f32) -> Option<i16> {
+    if x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let (row, column) = volume.geometry.flip(y.floor() as f64, x.floor() as f64);
+    if row < 0.0 || column < 0.0 {
+        return None;
+    }
+    volume.hu(slice, row as usize, column as usize)
+}
+
+/// Which colour is which margin, while they are shown.
+fn legend(view: &View) -> ModelRc<LegendItem> {
+    let shown = view.margins && view.measured.values().any(|m| m.as_ref().is_ok_and(|m| !m.contours.is_empty()));
+    let items = if shown {
+        ["CTV", "PTV"]
+            .iter()
+            .zip(MARGINS_MM.iter().zip(MARGIN_COLOURS))
+            .map(|(name, (mm, c))| LegendItem { text: format!("{name} +{mm:.0} mm").into(), colour: ui_colour(c) })
+            .collect()
+    } else {
+        vec![]
+    };
+    model(items)
+}
+
+/// Measure lesions on the current scan, one after another, off the window's thread.
+fn measure(view: &View, lesions: Vec<Lesion>, send: &Sender<Loaded>, ui: &Weak<AppWindow>) {
+    let Some(scan) = view.patient.first().cloned() else { return };
+    spawn(send, ui, move |deliver| {
+        for lesion in lesions {
+            let result = service::measure(&scan, lesion.point, &MARGINS_MM);
+            deliver(Loaded::Measured(scan.series_uid.clone(), lesion.id, lesion.point, result));
+        }
+    });
 }
 
 /// Numbered rings for lesions near this slice. A lesion whose outline is
@@ -201,17 +270,34 @@ fn show(ui: &AppWindow, view: &View) {
     let current_date = &view.patient[0].study_date;
 
     let mut rgba = current.render(view.slice, view.window);
-    let outlines: Vec<(usize, &Outline)> = match &view.track {
-        Some(track) => track
-            .lesions
-            .iter()
-            .filter_map(|lesion| Some((lesion.id, lesion.at(current_date)?.outline.as_ref()?)))
-            .collect(),
-        None => vec![],
-    };
-    for (i, outline) in &outlines {
-        paint(&mut rgba, current, outline, view.slice, colour(*i));
+    // outlines on this slice, which move each lesion's number off its ring
+    let mut drawn: Vec<(usize, Outline)> = vec![];
+    for lesion in &view.lesions {
+        let quick = view.measured.get(&lesion.id).and_then(|m| m.as_ref().ok());
+        // Track's, once it has run; the same measurement as on marking
+        let tracked = view.track.as_ref().and_then(|t| t.lesions.iter().find(|l| l.id == lesion.id)?.at(current_date)?.outline.clone());
+        let outline = tracked.or_else(|| quick?.outline.clone());
+        if let (true, Some(quick)) = (view.margins, quick) {
+            let mut here: Vec<&Contour> = quick.contours.iter().filter(|c| c.slice == view.slice).collect();
+            // widest first, so the lesion's own outline ends on top
+            here.sort_by(|a, b| b.margin_mm.total_cmp(&a.margin_mm));
+            for c in &here {
+                let shade = MARGINS_MM.iter().position(|m| *m == c.margin_mm).map_or(colour(lesion.id), |i| MARGIN_COLOURS[i]);
+                paint_edge(&mut rgba, current, &c.edge, shade);
+            }
+            if let Some(gtv) = here.iter().find(|c| c.margin_mm == 0.0) {
+                drawn.push((lesion.id, Outline { slice: view.slice, edge: gtv.edge.clone(), long_axis: vec![] }));
+            }
+        }
+        if let Some(outline) = outline {
+            paint(&mut rgba, current, &outline, view.slice, colour(lesion.id));
+            drawn.push((lesion.id, outline));
+        }
     }
+    let outlines: Vec<(usize, &Outline)> = drawn.iter().map(|(i, o)| (*i, o)).collect();
+    ui.set_legend(legend(view));
+    ui.set_probe_text(probe_text(view, 0).into());
+    ui.set_prior_probe_text(probe_text(view, 1).into());
     let points: Vec<(usize, [f64; 3])> = view.lesions.iter().map(|l| (l.id, l.point)).collect();
     ui.set_slice(image(&rgba, current));
     ui.set_image_width(columns as i32);
@@ -304,7 +390,12 @@ fn panel(ui: &AppWindow, view: &View) {
             .map(|l| LesionCard {
                 title: format!("Lesion {}", l.id).into(),
                 colour: ui_colour(colour(l.id)),
-                latest: "".into(),
+                latest: match view.measured.get(&l.id) {
+                    Some(Ok(m)) => format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm),
+                    Some(Err(_)) => "not measured".into(),
+                    None => "measuring…".into(),
+                }
+                .into(),
                 change: "".into(),
                 rows: model(vec![]),
             })
@@ -539,6 +630,8 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
     view.track = None;
     view.tracking = None;
     view.generation += 1;
+    view.measured.clear();
+    view.announce = None;
     view.marking = false;
     ui.set_marking(false);
     if view.check.is_some() {
@@ -612,7 +705,7 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     ui.set_message("Loading…".into());
     ui.set_status(
         restored
-            .unwrap_or("Wheel: slices. Ctrl+wheel: zoom. Drag: pan. Right-drag: window. Double-click: fit.".into())
+            .unwrap_or("Wheel: slices. Ctrl+wheel or the buttons on top: zoom. Drag: pan. Right-drag: window. Double-click: fit.".into())
             .into(),
     );
 
@@ -689,7 +782,14 @@ fn main() -> anyhow::Result<()> {
         generation: 0,
         check: None,
         natives: HashMap::new(),
+        measured: HashMap::new(),
+        announce: None,
+        margins: false,
+        probes: [None, None],
     }));
+
+    // Loading happens on other threads, so the window never freezes.
+    let (send, received) = mpsc::channel::<Loaded>();
 
     let weak = ui.as_weak();
     ui.on_drag(move || {
@@ -749,6 +849,7 @@ fn main() -> anyhow::Result<()> {
 
     let weak = ui.as_weak();
     let state = view.clone();
+    let sender = send.clone();
     ui.on_mark(move |x, y| {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
@@ -762,6 +863,9 @@ fn main() -> anyhow::Result<()> {
         let point = current.geometry.to_patient([view.slice as f64, row, column]);
         let id = view.lesions.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         view.lesions.push(Lesion { id, point });
+        view.measured.remove(&id);
+        view.announce = Some(id);
+        measure(&view, vec![Lesion { id, point }], &sender, &ui.as_weak());
         // a new lesion makes any result, finished or running, out of date
         view.track = None;
         view.tracking = None;
@@ -769,7 +873,7 @@ fn main() -> anyhow::Result<()> {
         if view.check.is_some() {
             leave_check(&ui, &mut view);
         }
-        ui.set_status(format!("Lesion {id} marked on slice {}.", slices - view.slice).into());
+        ui.set_status(format!("Lesion {id} marked on slice {}. Measuring…", slices - view.slice).into());
         persist(&ui, &view);
         show(&ui, &view);
         panel(&ui, &view);
@@ -797,6 +901,7 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         let gone = view.lesions.remove(c);
+        view.measured.remove(&gone.id);
         let mut emptied = false;
         if let Some(track) = view.track.as_mut() {
             track.lesions.retain(|l| l.id != gone.id);
@@ -867,6 +972,36 @@ fn main() -> anyhow::Result<()> {
 
     let weak = ui.as_weak();
     let state = view.clone();
+    ui.on_toggle_margins(move || {
+        let mut view = state.borrow_mut();
+        view.margins = !view.margins;
+        let ui = weak.unwrap();
+        ui.set_margins(view.margins);
+        show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_probe(move |which, x, y| {
+        let mut view = state.borrow_mut();
+        let which = (which as usize).min(1);
+        view.probes[which] = Some((x, y));
+        let text = probe_text(&view, which);
+        let ui = weak.unwrap();
+        if which == 0 { ui.set_probe_text(text.into()) } else { ui.set_prior_probe_text(text.into()) }
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_probe_left(move |which| {
+        let which = (which as usize).min(1);
+        state.borrow_mut().probes[which] = None;
+        let ui = weak.unwrap();
+        if which == 0 { ui.set_probe_text("".into()) } else { ui.set_prior_probe_text("".into()) }
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
     ui.on_stop_tools(move || {
         let mut view = state.borrow_mut();
         view.marking = false;
@@ -875,9 +1010,6 @@ fn main() -> anyhow::Result<()> {
         ui.set_marking(false);
         ui.set_measuring(false);
     });
-
-    // Loading happens on other threads, so the window never freezes.
-    let (send, received) = mpsc::channel::<Loaded>();
 
     let weak = ui.as_weak();
     let state = view.clone();
@@ -1006,6 +1138,7 @@ fn main() -> anyhow::Result<()> {
 
     let weak = ui.as_weak();
     let state = view.clone();
+    let sender = send.clone();
     ui.on_loaded(move || {
         let ui = weak.unwrap();
         while let Ok(loaded) = received.try_recv() {
@@ -1031,6 +1164,9 @@ fn main() -> anyhow::Result<()> {
                             ui.set_message("".into());
                             view.slice = volume.slices() / 2;
                             view.current = Some(volume);
+                            // lesions restored from last time get their outlines back
+                            let lesions = view.lesions.clone();
+                            measure(&view, lesions, &sender, &ui.as_weak());
                             show(&ui, &view);
                             panel(&ui, &view);
                         }
@@ -1100,6 +1236,29 @@ fn main() -> anyhow::Result<()> {
                     show(&ui, &view);
                     panel(&ui, &view);
                 }
+                Loaded::Measured(uid, id, point, result) => {
+                    // a lesion deleted since, or its number given to a new one
+                    if current_uid.as_ref() != Some(&uid) || !view.lesions.iter().any(|l| l.id == id && l.point == point) {
+                        continue;
+                    }
+                    match &result {
+                        Ok(m) if view.announce == Some(id) => ui.set_status(
+                            format!(
+                                "Lesion {id}: {:.1} × {:.1} mm. The outline is what was measured, the white line its long axis.",
+                                m.long_axis_mm, m.short_axis_mm
+                            )
+                            .into(),
+                        ),
+                        Ok(_) => {}
+                        Err(e) => ui.set_status(format!("Lesion {id} could not be measured: {e}").into()),
+                    }
+                    if view.announce == Some(id) {
+                        view.announce = None;
+                    }
+                    view.measured.insert(id, result.map_err(|e| format!("{e:#}")));
+                    show(&ui, &view);
+                    panel(&ui, &view);
+                }
                 Loaded::Native(uid, result) => {
                     match result {
                         Ok(volume) => {
@@ -1144,6 +1303,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_margins_label(format!("Show margins: CTV +{:.0} mm, PTV +{:.0} mm", MARGINS_MM[0], MARGINS_MM[1]).into());
     ui.set_message("Loading…".into());
     let weak = ui.as_weak();
     spawn(&send, &weak, |deliver| {
@@ -1208,6 +1368,20 @@ mod tests {
         assert!(ring.ring && !outlined.ring);
         // flipped, the outline's top right is row 0, column 1
         assert_eq!((outlined.x, outlined.y), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_value_shown_is_the_pixel_under_the_mouse() {
+        for orientation in [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]] {
+            let v = volume(orientation);
+            for (row, column) in [(0, 0), (1, 2), (0, 1)] {
+                let shown = drawn_at(&v, row, column);
+                let (x, y) = ((shown % 3) as f32 + 0.6, (shown / 3) as f32 + 0.2);
+                assert_eq!(hu_at(&v, 0, x, y), Some((row * 3 + column) as i16 * 100));
+            }
+            assert_eq!(hu_at(&v, 0, 3.5, 0.0), None);
+            assert_eq!(hu_at(&v, 0, -0.5, 0.0), None);
+        }
     }
 
     #[test]

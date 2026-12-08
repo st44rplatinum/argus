@@ -1,12 +1,12 @@
 import { AboutSlint, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TitleBar } from "title-bar.slint";
-import { Viewport, Marker, RulerLine } from "viewport.slint";
+import { Viewport, Marker, RulerLine, LegendItem } from "viewport.slint";
 import { Rail, RailItem } from "rail.slint";
 import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
 
 export { RailItem } from "rail.slint";
-export { Marker, RulerLine } from "viewport.slint";
+export { Marker, RulerLine, LegendItem } from "viewport.slint";
 export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
 
 component Button inherits Rectangle {
@@ -104,6 +104,11 @@ export component AppWindow inherits Window {
     in-out property <float> view-u: 0.5;
     in-out property <float> view-v: 0.5;
     in property <string> version;
+    in property <string> probe-text;
+    in property <string> prior-probe-text;
+    in property <bool> margins;
+    in property <string> margins-label;
+    in property <[LegendItem]> legend;
     property <bool> about-open;
 
     // the Slint logo comes in a light and a dark version
@@ -134,6 +139,10 @@ export component AppWindow inherits Window {
     callback delete-ruler();
     callback pick-preset(int);
     callback stop-tools();
+    // which viewport, and image pixels
+    callback probe(int, float, float);
+    callback probe-left(int);
+    callback toggle-margins();
 
     forward-focus: keys;
 
@@ -251,6 +260,11 @@ export component AppWindow inherits Window {
                         scroll(n) => { root.scroll(0, n); }
                         adjust-window(dx, dy) => { root.adjust-window(dx, dy); }
                         mark(x, y) => { root.mark(x, y); }
+                        zoom-buttons: true;
+                        legend: root.legend;
+                        probe-text: root.probe-text;
+                        probe(x, y) => { root.probe(0, x, y); }
+                        probe-left => { root.probe-left(0); }
                     }
 
                     if root.comparing: Viewport {
@@ -269,6 +283,9 @@ export component AppWindow inherits Window {
                         message: root.prior-message;
                         scroll(n) => { root.scroll(1, n); }
                         adjust-window(dx, dy) => { root.adjust-window(dx, dy); }
+                        probe-text: root.prior-probe-text;
+                        probe(x, y) => { root.probe(1, x, y); }
+                        probe-left => { root.probe-left(1); }
                     }
                 }
             }
@@ -284,6 +301,9 @@ export component AppWindow inherits Window {
                 sum-title: root.sum-title;
                 later: root.later;
                 can-edit: root.can-edit;
+                margins: root.margins;
+                margins-label: root.margins-label;
+                toggle-margins => { root.toggle-margins(); }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
                 clear => { root.clear-lesions(); }

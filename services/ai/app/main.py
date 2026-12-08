@@ -232,6 +232,38 @@ def segment(request: SegmentRequest):
     return result
 
 
+class MeasureRequest(BaseModel):
+    study_uid: str
+    series_uid: str
+    point: list[float]
+    margins_mm: list[float] = []
+
+
+@app.post("/measure")
+def measure(request: MeasureRequest):
+    """One lesion in one scan, the way Track measures it, in well under a second."""
+    from .nifti import crop_to_sitk
+    from .tasks.lesion_change import measure_lesion, shift
+
+    if len(request.point) != 3:
+        raise HTTPException(422, "the point is x, y, z")
+    if any(m <= 0 or m > 50 for m in request.margins_mm):
+        raise HTTPException(422, "margins are between 0 and 50 mm")
+    try:
+        volume = cached_load_series(request.study_uid, request.series_uid)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
+
+    # the 20 mm box measure_lesion grows in, the widest margin, and a little over
+    reach = 20.0 + max(request.margins_mm, default=0.0) + 3.0
+    try:
+        image, offset = crop_to_sitk(volume, request.point, reach)
+        measured = measure_lesion(image, request.point, margins_mm=tuple(request.margins_mm))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return shift(measured, offset)
+
+
 # a change to the model or to any service code starts the cache afresh
 CACHE_VERSION = f"{MODEL_VERSION}+{code_version()}"
 

@@ -99,3 +99,42 @@ def test_outline_is_in_the_whole_scans_voxels():
     assert 16 <= np.hypot(r1 - r2, c1 - c2) <= 19
     # numpy integers don't go through JSON
     json.dumps(outline)
+
+
+def test_margins_grow_the_outline_by_their_width():
+    image, _ = liver_with_lesion(0.0)
+    contours = measure_lesion(image, (20.0, 20.0, 20.0), margins_mm=(5.0,))["contours"]
+
+    middle = {c["margin_mm"]: np.asarray(c["edge"]) for c in contours if c["slice"] == 20}
+    for margin, (low, high) in {0.0: (8, 9.5), 5.0: (13, 14.5)}.items():
+        distances = np.hypot(middle[margin][:, 0] - 20, middle[margin][:, 1] - 20)
+        assert np.all((distances >= low) & (distances <= high)), margin
+    # grown in 3D, so it reaches slices the lesion doesn't
+    slices = lambda m: {c["slice"] for c in contours if c["margin_mm"] == m}
+    assert min(slices(5.0)) == min(slices(0.0)) - 5
+    json.dumps(contours)
+
+
+def test_a_cropped_box_measures_as_the_whole_scan():
+    from types import SimpleNamespace
+
+    from app.nifti import crop_to_sitk, volume_to_sitk
+    from app.tasks.lesion_change import shift
+
+    z, y, x = np.indices((30, 90, 80))
+    array = np.where((z - 12) ** 2 * 4 + (y - 50) ** 2 * 0.64 + (x - 30) ** 2 * 0.64 <= 64, -10.0, 30.0)
+    volume = SimpleNamespace(
+        array=array.astype(np.float32), shape=array.shape, spacing=(2.0, 0.8, 0.8),
+        origin=(-100.0, 50.0, 30.0), orientation=(1, 0, 0, 0, 1, 0),
+    )
+    whole = volume_to_sitk(volume)
+    point = whole.TransformIndexToPhysicalPoint((30, 50, 12))
+
+    expected = measure_lesion(whole, point, margins_mm=(10.0,))
+    image, offset = crop_to_sitk(volume, point, 33.0)
+    assert image.GetSize() != whole.GetSize()
+    got = shift(measure_lesion(image, point, margins_mm=(10.0,)), offset)
+
+    assert got["volume_mm3"] == pytest.approx(expected["volume_mm3"])
+    assert got["outline"] == expected["outline"]
+    assert got["contours"] == expected["contours"]

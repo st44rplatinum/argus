@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::timeline::Track;
+use crate::timeline::{Outline, Track};
 use crate::volume::{Geometry, Volume};
 
 const SERVICE: &str = "http://127.0.0.1:8000";
@@ -53,6 +53,46 @@ pub fn volume(study_uid: &str, series_uid: &str) -> Result<Volume> {
     let mut bytes = Vec::new();
     response.into_reader().read_to_end(&mut bytes)?;
     Volume::from_bytes(geometry, &bytes)
+}
+
+/// One lesion measured in one scan, as Track would, and grown by margins.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Measured {
+    pub long_axis_mm: f64,
+    pub short_axis_mm: f64,
+    pub outline: Option<Outline>,
+    #[serde(default)]
+    pub contours: Vec<Contour>,
+}
+
+/// The lesion, or the lesion grown by `margin_mm`, on one slice.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Contour {
+    pub margin_mm: f64,
+    pub slice: usize,
+    pub edge: Vec<[usize; 2]>,
+}
+
+pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: &[f64]) -> Result<Measured> {
+    let request = json!({
+        "study_uid": scan.study_uid,
+        "series_uid": scan.series_uid,
+        "point": point,
+        "margins_mm": margins_mm,
+    });
+    let response = ureq::post(&format!("{SERVICE}/measure"))
+        .timeout(Duration::from_secs(120))
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string());
+    match response {
+        Ok(response) => Ok(serde_json::from_str(&response.into_string()?)?),
+        // the service says why: air, too faint, outside the scan
+        Err(ureq::Error::Status(_, response)) => {
+            let body: Value = serde_json::from_str(&response.into_string()?).unwrap_or_default();
+            bail!("{}", body["detail"].as_str().unwrap_or("could not measure here"))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Submit a job and wait for it, telling `stage` what it is doing.

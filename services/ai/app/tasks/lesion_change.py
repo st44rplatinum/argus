@@ -43,12 +43,15 @@ class NotSeen(ValueError):
 SAME_LESION = (0.4, 2.5)
 
 
-def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
+def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=()):
     """Grow a lesion from a point, within a box around it so it cannot leak far.
 
     `like` is the contrast (HU against its surroundings) the same lesion has
     in another scan. With it, only a lesion of that kind counts here, and
     NotSeen is raised when there isn't one, as for a lesion that is new.
+
+    With `margins_mm`, also its outline on every slice, and the outlines of
+    it grown by each margin (a CTV or PTV drawn around the GTV).
     """
     import numpy as np
     import SimpleITK as sitk
@@ -101,7 +104,7 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
         raise NotSeen("too faint against the noise to measure here")
     axes = axial_axes(mask, spacing[::-1])
 
-    return {
+    result = {
         "volume_mm3": float(mask.sum() * np.prod(spacing)),
         "long_axis_mm": axes["long_mm"],
         "short_axis_mm": axes["short_mm"],
@@ -110,6 +113,62 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None):
         "diameter_mm": axes["long_mm"],
         "outline": _outline(mask, axes, lower),
     }
+    if margins_mm:
+        result["contours"] = _contours(mask, lower, spacing, size, margins_mm)
+    return result
+
+
+def _contours(mask, lower, spacing, size, margins_mm):
+    """The lesion's outline on each slice, and grown by each margin in 3D.
+
+    A plain geometric expansion, not cut back at bone or air as a CTV drawn
+    by hand would be. `lower`, `spacing` and `size` are (x, y, z).
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    from ..recist import _edge
+
+    zyx_spacing = np.asarray(spacing, dtype=float)[::-1]
+    pad = np.ceil(max(margins_mm) / zyx_spacing).astype(int) + 1
+    grown = np.pad(mask, [(int(p), int(p)) for p in pad])
+    # mm from each voxel to the lesion
+    distance = ndimage.distance_transform_edt(~grown, sampling=zyx_spacing)
+    start = np.asarray(lower)[::-1] - pad
+    rows, columns = int(size[1]), int(size[0])
+
+    contours = []
+    for margin in (0.0, *margins_mm):
+        region = grown if margin == 0 else distance <= margin
+        for z in np.flatnonzero(region.any(axis=(1, 2))):
+            slice_ = int(z + start[0])
+            if not 0 <= slice_ < size[2]:
+                continue
+            edge = _edge(region[z]) + start[1:]
+            inside = (edge[:, 0] >= 0) & (edge[:, 0] < rows) & (edge[:, 1] >= 0) & (edge[:, 1] < columns)
+            contours.append({
+                "margin_mm": float(margin),
+                "slice": slice_,
+                "edge": edge[inside].astype(int).tolist(),
+            })
+    return contours
+
+
+def shift(measured, offset):
+    """Move what measure_lesion found in a cropped box into the whole scan.
+
+    `offset` is where the box starts, as (slice, row, column).
+    """
+    dz, dy, dx = offset
+    outline = measured.get("outline")
+    if outline:
+        outline["slice"] += dz
+        outline["edge"] = [[row + dy, column + dx] for row, column in outline["edge"]]
+        outline["long_axis"] = [[row + dy, column + dx] for row, column in outline["long_axis"]]
+    for contour in measured.get("contours", []):
+        contour["slice"] += dz
+        contour["edge"] = [[row + dy, column + dx] for row, column in contour["edge"]]
+    return measured
 
 
 def _outline(mask, axes, lower):

@@ -15,6 +15,34 @@ export struct Marker {
     ring: bool,
 }
 
+/// One colour of the margins key.
+export struct LegendItem {
+    text: string,
+    colour: color,
+}
+
+/// A small button over the image.
+component OverlayButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+
+    width: max(24px, label.preferred-width + 12px);
+    height: 22px;
+    border-radius: 4px;
+    background: touch.has-hover ? #2c3137e0 : #16181bc0;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    label := Text {
+        text: root.text;
+        color: Theme.text-primary;
+        font-size: 12px;
+    }
+}
+
 /// A distance, in image pixels.
 export struct RulerLine {
     x1: float,
@@ -40,6 +68,10 @@ export component Viewport inherits Rectangle {
     in property <string> window-text;
     in property <string> note;
     in property <string> message;
+    // the value under the mouse
+    in property <string> probe-text;
+    in property <bool> zoom-buttons;
+    in property <[LegendItem]> legend;
     // shared by both viewports: how far in, and which point of the image
     // (0 to 1 across and down) sits in the middle
     in-out property <float> zoom: 1;
@@ -50,6 +82,9 @@ export component Viewport inherits Rectangle {
     // a click on the image, in image pixels
     callback mark(float, float);
     callback measured(float, float, float, float);
+    // the mouse over the image, in image pixels, and off it
+    callback probe(float, float);
+    callback probe-left();
 
     // eov's wheel step
     property <float> zoom-step: 1.3225;
@@ -223,7 +258,41 @@ export component Viewport inherits Rectangle {
                 }
                 root.last-x = self.mouse-x;
                 root.last-y = self.mouse-y;
+                root.probe(root.image-x(self.mouse-x), root.image-y(self.mouse-y));
             }
+        }
+        changed has-hover => {
+            if !self.has-hover {
+                root.probe-left();
+            }
+        }
+    }
+
+    if root.zoom-buttons && root.slice-text != "": HorizontalLayout {
+        x: (parent.width - self.preferred-width) / 2;
+        y: 8px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        spacing: 4px;
+        OverlayButton { text: "−"; clicked => { root.zoom-at(1 / root.zoom-step, root.width / 2, root.height / 2); } }
+        OverlayButton { text: Math.round(root.zoom * 100) + "%"; width: 48px; clicked => { root.fit-view(); } }
+        OverlayButton { text: "+"; clicked => { root.zoom-at(root.zoom-step, root.width / 2, root.height / 2); } }
+        OverlayButton { text: "Fit"; clicked => { root.fit-view(); } }
+    }
+
+    if root.legend.length > 0: HorizontalLayout {
+        x: parent.width - self.preferred-width - 12px;
+        y: parent.height - self.preferred-height - 30px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        spacing: 10px;
+        for item in root.legend: HorizontalLayout {
+            spacing: 4px;
+            Rectangle {
+                width: 12px;
+                Rectangle { width: 12px; height: 2px; background: item.colour; }
+            }
+            Label { text: item.text; color: item.colour; }
         }
     }
 
@@ -234,7 +303,8 @@ export component Viewport inherits Rectangle {
     Label { x: parent.width - self.width - 12px; y: parent.height - self.height - 10px; text: root.note; color: Theme.accent; }
     Label { x: 12px; y: (parent.height - self.height) / 2; text: "R"; color: Theme.text-secondary; visible: root.slice-text != ""; }
     Label { x: parent.width - self.width - 12px; y: (parent.height - self.height) / 2; text: "L"; color: Theme.text-secondary; visible: root.slice-text != ""; }
-    Label { x: (parent.width - self.width) / 2; y: 10px; text: Math.round(root.zoom * 100) + "%"; color: Theme.text-secondary; visible: root.zoom != 1 && root.slice-text != ""; }
+    Label { x: (parent.width - self.width) / 2; y: 10px; text: Math.round(root.zoom * 100) + "%"; color: Theme.text-secondary; visible: !root.zoom-buttons && root.zoom != 1 && root.slice-text != ""; }
+    Label { x: 12px; y: parent.height - self.height - 28px; text: root.probe-text; color: Theme.text-secondary; }
 
     Text {
         width: parent.width * 0.7;

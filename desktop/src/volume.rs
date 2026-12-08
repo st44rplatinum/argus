@@ -78,6 +78,12 @@ impl Volume {
         self.geometry.shape[0]
     }
 
+    /// Hounsfield units at a stored (slice, row, column).
+    pub fn hu(&self, slice: usize, row: usize, column: usize) -> Option<i16> {
+        let [slices, rows, columns] = self.geometry.shape;
+        (slice < slices && row < rows && column < columns).then(|| self.hu[(slice * rows + row) * columns + column])
+    }
+
     /// One slice as RGBA, patient's right on the left and front at the top.
     pub fn render(&self, slice: usize, window: Window) -> Vec<u8> {
         let [_, rows, columns] = self.geometry.shape;

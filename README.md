@@ -21,8 +21,10 @@ for the models.
 - **Desktop app**: lesion tracking in its own window, with an installer
   that needs no admin rights. Each measurement shows the outline it came from,
   the results copy as a summary for the report, and each patient's lesions,
-  rulers and results are still there next time. Zoom, pan, a ruler and
-  window presets, with keys for each.
+  rulers and results are still there next time. A lesion is outlined and
+  measured as soon as it is marked, and can show CTV and PTV margins
+  (+10 and +20 mm) around it. Zoom buttons, pan, a ruler, window presets and
+  the HU value under the mouse.
 
 ![Desktop app, three lesions tracked through four scans](screenshots/desktop-tracked.png)
 

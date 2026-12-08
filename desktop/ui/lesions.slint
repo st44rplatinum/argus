@@ -64,7 +64,10 @@ export component LesionPanel inherits Rectangle {
     in property <[string]> later;
     // not while tracking runs
     in property <bool> can-edit: true;
+    in property <bool> margins;
+    in property <string> margins-label;
     callback check(int, int);
+    callback toggle-margins();
     callback delete(int);
     callback clear();
 
@@ -85,6 +88,34 @@ export component LesionPanel inherits Rectangle {
                     color: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
                     font-size: 11px;
                     clear-touch := TouchArea { clicked => { root.clear(); } }
+                }
+            }
+
+            if root.cards.length > 0: Rectangle {
+                height: 24px;
+                border-radius: 3px;
+                background: margins-touch.has-hover ? Theme.surface-hover : transparent;
+
+                margins-touch := TouchArea {
+                    clicked => { root.toggle-margins(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 14px;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 3px;
+                            border-width: 1px;
+                            border-color: root.margins ? Theme.accent : Theme.text-secondary;
+                            background: root.margins ? Theme.accent : transparent;
+                            Text { text: "✓"; color: #0b1f23; font-size: 11px; font-weight: 700; visible: root.margins; }
+                        }
+                    }
+                    Small { text: root.margins-label; horizontal-stretch: 1; }
                 }
             }
 

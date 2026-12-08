@@ -16,8 +16,35 @@ import SimpleITK as sitk
 
 def volume_to_sitk(volume) -> sitk.Image:
     """A Volume as a SimpleITK image, geometry intact."""
-    image = sitk.GetImageFromArray(volume.array.astype(np.float32))
+    return _place(sitk.GetImageFromArray(volume.array.astype(np.float32)), volume)
 
+
+def crop_to_sitk(volume, point, radius_mm: float) -> tuple[sitk.Image, tuple[int, int, int]]:
+    """The box within radius_mm of a point, as a SimpleITK image.
+
+    A whole scan as float32 is hundreds of MB; one lesion needs a few MB.
+    Also returns where the box starts in the whole volume, as (slice, row,
+    column), to move what is found in it back.
+    """
+    # geometry only, for the point's index
+    whole = _place(sitk.Image(1, 1, 1, sitk.sitkFloat32), volume)
+    centre = np.rint(whole.TransformPhysicalPointToContinuousIndex(tuple(map(float, point)))[::-1]).astype(int)
+    shape = np.asarray(volume.shape)
+    if np.any(centre < 0) or np.any(centre >= shape):
+        raise ValueError("point is outside this scan")
+
+    reach = np.ceil(radius_mm / np.asarray(volume.spacing, dtype=float)).astype(int)
+    lower = np.maximum(centre - reach, 0)
+    upper = np.minimum(centre + reach + 1, shape)
+    part = volume.array[lower[0] : upper[0], lower[1] : upper[1], lower[2] : upper[2]]
+
+    image = _place(sitk.GetImageFromArray(part.astype(np.float32)), volume)
+    image.SetOrigin(whole.TransformContinuousIndexToPhysicalPoint(tuple(float(v) for v in lower[::-1])))
+    return image, tuple(int(v) for v in lower)
+
+
+def _place(image: sitk.Image, volume) -> sitk.Image:
+    """Give an image the volume's spacing, origin and direction."""
     # Volume.spacing is (z, y, x); sitk wants (x, y, z).
     z_spacing, row_spacing, column_spacing = volume.spacing
     image.SetSpacing((float(column_spacing), float(row_spacing), float(z_spacing)))
