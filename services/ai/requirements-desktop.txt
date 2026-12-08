@@ -1,0 +1,14 @@
+# What the desktop installer carries: lesion tracking only, no
+# TotalSegmentator, torch or similar cases. highdicom is added by
+# scripts/build_installer.ps1, without pyjpegls.
+
+pydicom>=3.0
+SimpleITK>=2.4
+nibabel>=5.3
+numpy>=2.0
+scipy>=1.14
+fastapi>=0.115
+uvicorn>=0.32
+httpx>=0.28
+pydantic>=2.9
+dicomweb-client>=0.59

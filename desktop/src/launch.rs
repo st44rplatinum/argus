@@ -37,20 +37,27 @@ fn ready() -> bool {
     answers(&format!("http://127.0.0.1:{SERVICE}/health")) && answers(&format!("http://127.0.0.1:{ORTHANC}/system"))
 }
 
+// the installed copy carries its own Python; a checkout has the venv
+const PYTHONS: [&str; 2] = ["python/python.exe", ".venv/Scripts/python.exe"];
+
+fn python(root: &Path) -> Option<PathBuf> {
+    PYTHONS.iter().map(|p| root.join(p)).find(|p| p.is_file())
+}
+
 /// The project folder: above the program, or where the shortcut starts it.
 fn root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let places = exe.iter().flat_map(|e| e.ancestors().skip(1).map(Path::to_path_buf));
     places
         .chain(std::env::current_dir().ok())
-        .find(|p| p.join("services/ai/app/main.py").is_file() && p.join(".venv/Scripts/python.exe").is_file())
+        .find(|p| p.join("services/ai/app/main.py").is_file() && python(p).is_some())
 }
 
 fn start(root: &Path, log: &str, args: &[&str]) -> Result<Child> {
     let logs = root.join(".tooling/logs");
     fs::create_dir_all(&logs)?;
     let out = File::create(logs.join(log))?;
-    let mut command = Command::new(root.join(".venv/Scripts/python.exe"));
+    let mut command = Command::new(python(root).context("no Python in the Argus folder")?);
     command
         .args(args)
         .current_dir(root)

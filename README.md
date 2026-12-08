@@ -18,9 +18,15 @@ for the models.
   every earlier one: sizes, a chart, and the sum of long axes.
 - **Anomaly detection** (research): find planted liver lesions three ways and
   compare them honestly.
-- **Desktop app**: lesion tracking in its own window, started with one
-  double-click. Each measurement shows the outline it came from, and the
-  results copy as a summary for the report.
+- **Desktop app**: lesion tracking in its own window, with an installer
+  that needs no admin rights. Each measurement shows the outline it came from,
+  the results copy as a summary for the report, and each patient's lesions,
+  rulers and results are still there next time. Zoom, pan, a ruler and
+  window presets, with keys for each.
+
+![Desktop app, three lesions tracked through four scans](screenshots/desktop-tracked.png)
+
+![Desktop app, zoomed in with a ruler](screenshots/desktop-ruler.png)
 
 ![Similar cases](screenshots/viewer-similar.png)
 
@@ -112,6 +118,16 @@ powershell -ExecutionPolicy Bypass -File scripts/make_shortcut.ps1
 ```
 
 Then double-click Argus on the desktop.
+
+Installer for another computer (needs Inno Setup, and Python's embeddable zip
+in `.tooling`). It carries its own Python with only what tracking needs,
+Orthanc and the test cases, and installs per user:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+```
+
+The result is `dist/Argus-Setup-<version>.exe`.
 
 ## Known gaps
 
