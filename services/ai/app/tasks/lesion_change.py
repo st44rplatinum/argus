@@ -43,15 +43,15 @@ class NotSeen(ValueError):
 SAME_LESION = (0.4, 2.5)
 
 
-def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=()):
+def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None):
     """Grow a lesion from a point, within a box around it so it cannot leak far.
 
     `like` is the contrast (HU against its surroundings) the same lesion has
     in another scan. With it, only a lesion of that kind counts here, and
     NotSeen is raised when there isn't one, as for a lesion that is new.
 
-    With `margins_mm`, also its outline on every slice, and the outlines of
-    it grown by each margin (a CTV or PTV drawn around the GTV).
+    With `margins_mm`, even empty, also its outline on every slice, and the
+    outlines of it grown by each margin (a CTV or PTV drawn around the GTV).
     """
     import numpy as np
     import SimpleITK as sitk
@@ -113,7 +113,7 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=()):
         "diameter_mm": axes["long_mm"],
         "outline": _outline(mask, axes, lower),
     }
-    if margins_mm:
+    if margins_mm is not None:
         result["contours"] = _contours(mask, lower, spacing, size, margins_mm)
     return result
 
@@ -130,10 +130,10 @@ def _contours(mask, lower, spacing, size, margins_mm):
     from ..recist import _edge
 
     zyx_spacing = np.asarray(spacing, dtype=float)[::-1]
-    pad = np.ceil(max(margins_mm) / zyx_spacing).astype(int) + 1
+    pad = np.ceil(max(margins_mm, default=0.0) / zyx_spacing).astype(int) + 1
     grown = np.pad(mask, [(int(p), int(p)) for p in pad])
     # mm from each voxel to the lesion
-    distance = ndimage.distance_transform_edt(~grown, sampling=zyx_spacing)
+    distance = ndimage.distance_transform_edt(~grown, sampling=zyx_spacing) if margins_mm else None
     start = np.asarray(lower)[::-1] - pad
     rows, columns = int(size[1]), int(size[0])
 

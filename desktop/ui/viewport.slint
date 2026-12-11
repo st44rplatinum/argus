@@ -138,6 +138,9 @@ export component Viewport inherits Rectangle {
 
     background: black;
     clip: true;
+    // side by side, both get half, whatever text either shows
+    min-width: 0;
+    preferred-width: 0;
 
     Image {
         x: root.ox;

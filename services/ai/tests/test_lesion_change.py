@@ -115,6 +115,16 @@ def test_margins_grow_the_outline_by_their_width():
     json.dumps(contours)
 
 
+def test_no_margins_still_outlines_every_slice():
+    image, _ = liver_with_lesion(0.0)
+    measured = measure_lesion(image, (20.0, 20.0, 20.0), margins_mm=())
+
+    assert {c["margin_mm"] for c in measured["contours"]} == {0.0}
+    # a sphere of radius 9 around slice 20
+    assert {c["slice"] for c in measured["contours"]} == set(range(12, 29))
+    assert "contours" not in measure_lesion(image, (20.0, 20.0, 20.0))
+
+
 def test_a_cropped_box_measures_as_the_whole_scan():
     from types import SimpleNamespace
 

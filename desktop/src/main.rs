@@ -259,6 +259,28 @@ fn corner(volume: &Volume, outline: &Outline) -> (f32, f32) {
     (right as f32, top as f32)
 }
 
+/// The lesion already marked where a click at `point`, stored `[slice, row,
+/// column]`, lands: inside its outline on that slice, or on its own spot.
+fn marked_at(lesions: &[Lesion], measured: &HashMap<usize, Result<Measured, String>>, point: [f64; 3], at: [usize; 3]) -> Option<usize> {
+    let [slice, row, column] = at;
+    let found = lesions.iter().find(|l| {
+        // a second click before the first is measured
+        let near = (0..3).map(|k| (l.point[k] - point[k]).powi(2)).sum::<f64>().sqrt() < 3.0;
+        let Some(Ok(m)) = measured.get(&l.id) else { return near };
+        let gtv = m.contours.iter().filter(|c| c.margin_mm == 0.0).map(|c| (c.slice, &c.edge));
+        let mut edges = gtv.chain(m.outline.iter().map(|o| (o.slice, &o.edge)));
+        near || edges.any(|(s, edge)| s == slice && inside(edge, row, column))
+    });
+    found.map(|l| l.id)
+}
+
+/// Whether (row, column) lies within an outline's edge pixels, across and down.
+fn inside(edge: &[[usize; 2]], row: usize, column: usize) -> bool {
+    let between = |line: Vec<usize>, at: usize| line.iter().min().is_some_and(|a| *a <= at) && line.iter().max().is_some_and(|b| at <= *b);
+    between(edge.iter().filter(|e| e[0] == row).map(|e| e[1]).collect(), column)
+        && between(edge.iter().filter(|e| e[1] == column).map(|e| e[0]).collect(), row)
+}
+
 fn slice_text(slice: usize, slices: usize) -> String {
     // stored feet first, counted from the head
     format!("Slice {} / {slices}", slices - slice)
@@ -861,6 +883,10 @@ fn main() -> anyhow::Result<()> {
         }
         let (row, column) = current.geometry.flip(row, column);
         let point = current.geometry.to_patient([view.slice as f64, row, column]);
+        if let Some(id) = marked_at(&view.lesions, &view.measured, point, [view.slice, row as usize, column as usize]) {
+            ui.set_status(format!("That is lesion {id}, already marked. To mark it again, delete it first.").into());
+            return;
+        }
         let id = view.lesions.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         view.lesions.push(Lesion { id, point });
         view.measured.remove(&id);
@@ -1368,6 +1394,28 @@ mod tests {
         assert!(ring.ring && !outlined.ring);
         // flipped, the outline's top right is row 0, column 1
         assert_eq!((outlined.x, outlined.y), (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_click_on_a_marked_lesion_finds_it() {
+        // a ring around (5, 5) on slice 2, and a 10 mm margin as a square around that
+        let gtv = vec![[3, 5], [7, 5], [5, 3], [5, 7], [4, 4], [4, 6], [6, 4], [6, 6]];
+        let square = (0..=10).flat_map(|i| [[0, i], [10, i], [i, 0], [i, 10]]).collect();
+        let contours = vec![Contour { margin_mm: 0.0, slice: 2, edge: gtv }, Contour { margin_mm: 10.0, slice: 2, edge: square }];
+        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours };
+        let lesions = [Lesion { id: 1, point: [0.0; 3] }];
+        let measured = HashMap::from([(1, Ok(m))]);
+        let far = [50.0; 3];
+        assert_eq!(marked_at(&lesions, &measured, far, [2, 5, 5]), Some(1));
+        assert_eq!(marked_at(&lesions, &measured, far, [2, 4, 4]), Some(1));
+        // another slice, just outside, and inside only the margin
+        assert_eq!(marked_at(&lesions, &measured, far, [3, 5, 5]), None);
+        assert_eq!(marked_at(&lesions, &measured, far, [2, 5, 8]), None);
+        assert_eq!(marked_at(&lesions, &measured, far, [2, 1, 1]), None);
+        // still measuring: only its own spot
+        let pending = HashMap::new();
+        assert_eq!(marked_at(&lesions, &pending, [1.0, 1.0, 0.0], [2, 5, 5]), Some(1));
+        assert_eq!(marked_at(&lesions, &pending, far, [2, 5, 5]), None);
     }
 
     #[test]
