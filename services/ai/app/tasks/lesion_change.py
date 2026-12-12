@@ -5,6 +5,8 @@ from .registration import REGISTRATIONS
 
 SNAP_MM = 4.0
 SMOOTH_MM = 1.0
+EDGES = (0.4, 0.6)
+NUDGE_MM = 2.0
 
 
 def _snap(roi, seed, direction=0.0):
@@ -43,14 +45,15 @@ class NotSeen(ValueError):
 SAME_LESION = (0.4, 2.5)
 
 
-def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None):
+def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5):
     """Grow a lesion from a point, within a box around it so it cannot leak far.
 
     `like` is the contrast (HU against its surroundings) the same lesion has
     in another scan. With it, only a lesion of that kind counts here, and
     NotSeen is raised when there isn't one, as for a lesion that is new.
 
-    With `margins_mm`, even empty, also its outline on every slice, and the
+    `edge` is where between the surroundings (0) and the lesion (1) its edge
+    is drawn. With `margins_mm`, even empty, also its outline on every slice, and the
     outlines of it grown by each margin (a CTV or PTV drawn around the GTV).
     """
     import numpy as np
@@ -62,6 +65,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     size = np.asarray(image.GetSize())
     if np.any(index < 0) or np.any(index >= size):
         raise ValueError("point is outside this scan")
+    if not 0.0 <= edge <= 1.0:
+        raise ValueError("edge must be between 0.0 and 1.0")
 
     spacing = np.asarray(image.GetSpacing())
     radius = np.ceil(radius_mm / spacing).astype(int)
@@ -87,12 +92,13 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
 
     around = float(np.median(values))
     contrast = inside - around
+
     if like:
-        ratio = contrast / like  # negative when it goes the other way
+        ratio = contrast / like
         if not SAME_LESION[0] <= ratio <= SAME_LESION[1]:
             raise NotSeen(f"no matching lesion here ({contrast:+.0f} HU against {like:+.0f} HU now)")
 
-    half = (inside + around) / 2.0
+    half = around + (inside - around) * edge
     span = abs(around - inside)
     lower_hu, upper_hu = (inside - span, half) if inside < around else (half, inside + span)
 
@@ -116,6 +122,28 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     if margins_mm is not None:
         result["contours"] = _contours(mask, lower, spacing, size, margins_mm)
     return result
+
+
+def spread(image, point, long_axis_mm, like=None):
+    """The long axis measured nine ways: the usual one, the edge drawn at 40%
+    and 60%, and from six points NUDGE_MM away. A try that finds no lesion is
+    skipped. `like` as for the main measurement.
+    """
+    import numpy as np
+
+    point = np.asarray(point, dtype=float)
+    tries = [dict(seed_point=tuple(map(float, point)), edge=edge) for edge in EDGES]
+    for axis in np.eye(3):
+        for sign in (-1, 1):
+            tries.append(dict(seed_point=tuple(map(float, point + sign * NUDGE_MM * axis))))
+
+    values = [float(long_axis_mm)]
+    for kwargs in tries:
+        try:
+            values.append(float(measure_lesion(image, like=like, **kwargs)["long_axis_mm"]))
+        except ValueError:
+            pass
+    return {"low_mm": min(values), "high_mm": max(values), "tries": len(tries) + 1, "measured": len(values)}
 
 
 def _contours(mask, lower, spacing, size, margins_mm):

@@ -243,12 +243,13 @@ class MeasureRequest(BaseModel):
 def measure(request: MeasureRequest):
     """One lesion in one scan, the way Track measures it, in well under a second."""
     from .nifti import crop_to_sitk
-    from .tasks.lesion_change import measure_lesion, shift
+    from .tasks.lesion_change import measure_lesion, spread, shift
 
     if len(request.point) != 3:
         raise HTTPException(422, "the point is x, y, z")
-    if any(m <= 0 or m > 50 for m in request.margins_mm):
-        raise HTTPException(422, "margins are between 0 and 50 mm")
+    # up to 30 mm each for the CTV and the PTV around it
+    if any(m <= 0 or m > 60 for m in request.margins_mm):
+        raise HTTPException(422, "margins are between 0 and 60 mm")
     try:
         volume = cached_load_series(request.study_uid, request.series_uid)
     except Exception as exc:
@@ -259,6 +260,7 @@ def measure(request: MeasureRequest):
     try:
         image, offset = crop_to_sitk(volume, request.point, reach)
         measured = measure_lesion(image, request.point, margins_mm=tuple(request.margins_mm))
+        measured["spread"] = spread(image, request.point, measured["long_axis_mm"])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return shift(measured, offset)

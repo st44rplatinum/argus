@@ -29,6 +29,7 @@ pub struct Measurement {
     /// where it was looked for, mm in that scan
     pub point: Option<[f64; 3]>,
     pub outline: Option<Outline>,
+    pub spread: Option<Spread>,
 }
 
 /// What grew, in that scan's own voxels.
@@ -37,6 +38,23 @@ pub struct Outline {
     pub slice: usize,
     pub edge: Vec<[usize; 2]>,
     pub long_axis: Vec<[usize; 2]>,
+}
+
+/// The shortest and longest long axis when measured again from nearby
+/// points and with the edge drawn a little in or out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spread {
+    pub low_mm: f64,
+    pub high_mm: f64,
+    pub tries: usize,
+    pub measured: usize,
+}
+
+impl Spread {
+    /// How far the long axis moved from `mm`, whichever side is further.
+    pub fn plus_minus(&self, mm: f64) -> f64 {
+        (self.high_mm - mm).max(mm - self.low_mm)
+    }
 }
 
 impl Tracked {
@@ -168,6 +186,12 @@ fn plural(n: usize) -> String {
     format!("{n} lesion{}", if n == 1 { "" } else { "s" })
 }
 
+/// Whether a change in long axis is no bigger than both spreads together.
+pub fn within(a: &Measurement, b: &Measurement) -> bool {
+    let (Some(sa), Some(sb)) = (&a.spread, &b.spread) else { return false };
+    (a.long_axis_mm - b.long_axis_mm).abs() <= sa.plus_minus(a.long_axis_mm) + sb.plus_minus(b.long_axis_mm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,9 +291,34 @@ mod tests {
         let json = r#"{"dates":["20240101","20250701"],"lesions":[{"id":1,"measurements":[
             {"date":"20240101","seen":false,"reason":"too faint","point":[1,2,3]},
             {"date":"20250701","seen":true,"volume_mm3":6770,"long_axis_mm":25,"short_axis_mm":24.3,"point":[1,2,3],
-             "outline":{"slice":4,"edge":[[1,2],[3,4]],"long_axis":[[1,2],[3,4]]}}]}]}"#;
+             "outline":{"slice":4,"edge":[[1,2],[3,4]],"long_axis":[[1,2],[3,4]]},
+             "spread":{"low_mm":24.6,"high_mm":25.4,"tries":9,"measured":9}}]}]}"#;
         let t: Track = serde_json::from_str(json).unwrap();
         assert!(!t.lesions[0].measurements[0].seen);
         assert_eq!(t.lesions[0].measurements[1].outline.as_ref().unwrap().slice, 4);
+        assert_eq!(t.lesions[0].measurements[1].spread.as_ref().unwrap().high_mm, 25.4);
+        // saved before spreads existed
+        assert!(t.lesions[0].measurements[0].spread.is_none());
+    }
+
+    fn spread(low_mm: f64, high_mm: f64) -> Option<Spread> {
+        Some(Spread { low_mm, high_mm, tries: 9, measured: 9 })
+    }
+
+    #[test]
+    fn plus_minus_is_the_further_side() {
+        let s = spread(25.0, 25.8).unwrap();
+        assert!((s.plus_minus(25.0) - 0.8).abs() < 1e-9);
+        assert!((s.plus_minus(25.4) - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_change_inside_both_spreads_is_noise() {
+        let a = Measurement { spread: spread(24.8, 25.2), ..seen("1", 25.0) };
+        let b = Measurement { spread: spread(25.1, 25.5), ..seen("2", 25.3) };
+        let c = Measurement { spread: spread(25.8, 26.2), ..seen("3", 26.0) };
+        assert!(within(&a, &b));
+        assert!(!within(&a, &c));
+        assert!(!within(&a, &seen("4", 25.0)));
     }
 }

@@ -18,7 +18,7 @@ use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak
 
 use service::{Contour, Measured, Scan};
 use store::{Lesion, Ruler};
-use timeline::{Measurement, Outline, Track, change, summary};
+use timeline::{Measurement, Outline, Spread, Track, change, summary, within};
 use volume::{Volume, Window};
 
 slint::include_modules!();
@@ -46,8 +46,7 @@ const PRESETS: [Window; 4] = [
     Window { center: 400.0, width: 1800.0 },
 ];
 
-// CTV and PTV as plain margins around the GTV, and their colours
-const MARGINS_MM: [f64; 2] = [10.0, 20.0];
+// CTV and PTV, drawn as plain margins around the GTV
 const MARGIN_COLOURS: [[u8; 3]; 2] = [[0xfd, 0xe0, 0x47], [0x67, 0xe8, 0xf9]];
 
 fn ui_colour(c: [u8; 3]) -> Color {
@@ -90,6 +89,8 @@ struct View {
     /// the lesion just marked, whose size goes in the status bar
     announce: Option<usize>,
     margins: bool,
+    /// GTV to CTV, and CTV to PTV
+    margins_mm: [f64; 2],
     /// the mouse over each viewport, image pixels
     probes: [Option<(f32, f32)>; 2],
 }
@@ -197,10 +198,12 @@ fn hu_at(volume: &Volume, slice: usize, x: f32, y: f32) -> Option<i16> {
 fn legend(view: &View) -> ModelRc<LegendItem> {
     let shown = view.margins && view.measured.values().any(|m| m.as_ref().is_ok_and(|m| !m.contours.is_empty()));
     let items = if shown {
-        ["CTV", "PTV"]
-            .iter()
-            .zip(MARGINS_MM.iter().zip(MARGIN_COLOURS))
-            .map(|(name, (mm, c))| LegendItem { text: format!("{name} +{mm:.0} mm").into(), colour: ui_colour(c) })
+        rings(view.margins_mm)
+            .into_iter()
+            .map(|(i, _)| LegendItem {
+                text: format!("{} +{:.0} mm", ["CTV", "PTV"][i], view.margins_mm[i]).into(),
+                colour: ui_colour(MARGIN_COLOURS[i]),
+            })
             .collect()
     } else {
         vec![]
@@ -208,12 +211,17 @@ fn legend(view: &View) -> ModelRc<LegendItem> {
     model(items)
 }
 
+fn margins_label(m: [f64; 2]) -> String {
+    format!("Show margins: CTV +{:.0} mm, PTV +{:.0} mm", m[0], m[1])
+}
+
 /// Measure lesions on the current scan, one after another, off the window's thread.
 fn measure(view: &View, lesions: Vec<Lesion>, send: &Sender<Loaded>, ui: &Weak<AppWindow>) {
     let Some(scan) = view.patient.first().cloned() else { return };
+    let margins = view.margins_mm;
     spawn(send, ui, move |deliver| {
         for lesion in lesions {
-            let result = service::measure(&scan, lesion.point, &MARGINS_MM);
+            let result = service::measure(&scan, lesion.point, margins);
             deliver(Loaded::Measured(scan.series_uid.clone(), lesion.id, lesion.point, result));
         }
     });
@@ -303,8 +311,14 @@ fn show(ui: &AppWindow, view: &View) {
             let mut here: Vec<&Contour> = quick.contours.iter().filter(|c| c.slice == view.slice).collect();
             // widest first, so the lesion's own outline ends on top
             here.sort_by(|a, b| b.margin_mm.total_cmp(&a.margin_mm));
+            let rings = rings(view.margins_mm);
             for c in &here {
-                let shade = MARGINS_MM.iter().position(|m| *m == c.margin_mm).map_or(colour(lesion.id), |i| MARGIN_COLOURS[i]);
+                // an old size, until the new one comes
+                let shade = match rings.iter().find(|(_, mm)| *mm == c.margin_mm) {
+                    Some((i, _)) => MARGIN_COLOURS[*i],
+                    None if c.margin_mm == 0.0 => colour(lesion.id),
+                    None => continue,
+                };
                 paint_edge(&mut rgba, current, &c.edge, shade);
             }
             if let Some(gtv) = here.iter().find(|c| c.margin_mm == 0.0) {
@@ -379,6 +393,33 @@ fn days(date: &str) -> f64 {
     (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) as f64
 }
 
+/// The rings to draw: (0 for CTV or 1 for PTV, mm from the GTV). A margin
+/// of 0 is the ring inside it, so it is left out.
+fn rings(m: [f64; 2]) -> Vec<(usize, f64)> {
+    let mut result = Vec::new();
+    if m[0] > 0.0 {
+        result.push((0, m[0]));
+    }
+    if m[1] > 0.0 {
+        result.push((1, m[0] + m[1]));
+    }
+    result
+}
+
+/// "25.0 ± 0.4", or "25.0" without a spread.
+fn long_axis_text(mm: f64, spread: Option<&Spread>) -> String {
+    match spread {
+        Some(s) => format!("{mm:.1} ± {:.1}", s.plus_minus(mm)),
+        None => format!("{mm:.1}"),
+    }
+}
+
+/// The change in long axis, "≈" when it is inside both spreads.
+fn change_text(from: &Measurement, to: &Measurement) -> String {
+    let text = change(from.long_axis_mm, to.long_axis_mm);
+    if within(from, to) { format!("≈{text}") } else { text }
+}
+
 /// The right-hand panel and the Track button.
 fn panel(ui: &AppWindow, view: &View) {
     let marked = view.lesions.len();
@@ -413,12 +454,13 @@ fn panel(ui: &AppWindow, view: &View) {
                 title: format!("Lesion {}", l.id).into(),
                 colour: ui_colour(colour(l.id)),
                 latest: match view.measured.get(&l.id) {
-                    Some(Ok(m)) => format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm),
+                    Some(Ok(m)) => format!("{} × {:.1} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref()), m.short_axis_mm),
                     Some(Err(_)) => "not measured".into(),
                     None => "measuring…".into(),
                 }
                 .into(),
                 change: "".into(),
+                within: false,
                 rows: model(vec![]),
             })
             .collect();
@@ -493,7 +535,8 @@ fn panel(ui: &AppWindow, view: &View) {
                         date: pretty_date(&m.date).into(),
                         size: format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm).into(),
                         volume: format!("{:.2} ml", m.volume_mm3 / 1000.0).into(),
-                        change: if m.date == f.date { "".into() } else { change(f.long_axis_mm, m.long_axis_mm).into() },
+                        change: if m.date == f.date { "".into() } else { change_text(f, m).into() },
+                        within: m.date != f.date && within(f, m),
                         seen: true,
                     },
                     _ => LesionRow {
@@ -501,6 +544,7 @@ fn panel(ui: &AppWindow, view: &View) {
                         size: "not seen".into(),
                         volume: "".into(),
                         change: "".into(),
+                        within: false,
                         seen: false,
                     },
                 })
@@ -508,11 +552,15 @@ fn panel(ui: &AppWindow, view: &View) {
             LesionCard {
                 title: format!("Lesion {}", lesion.id).into(),
                 colour: ui_colour(colour(lesion.id)),
-                latest: last.map(|m| format!("{:.1} mm", m.long_axis_mm)).unwrap_or("not seen".into()).into(),
+                latest: last
+                    .map(|m| format!("{} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref())))
+                    .unwrap_or("not seen".into())
+                    .into(),
                 change: match (first, last) {
-                    (Some(f), Some(l)) if f.date != l.date => change(f.long_axis_mm, l.long_axis_mm).into(),
+                    (Some(f), Some(l)) if f.date != l.date => change_text(f, l).into(),
                     _ => "".into(),
                 },
+                within: matches!((first, last), (Some(f), Some(l)) if f.date != l.date && within(f, l)),
                 rows: model(rows),
             }
         })
@@ -807,6 +855,7 @@ fn main() -> anyhow::Result<()> {
         measured: HashMap::new(),
         announce: None,
         margins: false,
+        margins_mm: [10.0, 10.0],
         probes: [None, None],
     }));
 
@@ -1004,6 +1053,21 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         ui.set_margins(view.margins);
         show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_margins_edited(move |ctv, ptv| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        view.margins_mm = [ctv.max(0) as f64, ptv.max(0) as f64];
+        ui.set_margins_label(margins_label(view.margins_mm).into());
+        // the rings come back at the new size about a second later
+        let lesions = view.lesions.clone();
+        measure(&view, lesions, &sender, &ui.as_weak());
+        show(&ui, &view);
+        panel(&ui, &view);
     });
 
     let weak = ui.as_weak();
@@ -1267,11 +1331,17 @@ fn main() -> anyhow::Result<()> {
                     if current_uid.as_ref() != Some(&uid) || !view.lesions.iter().any(|l| l.id == id && l.point == point) {
                         continue;
                     }
+
+                    // margins changed since: only the last round lands
+                    if result.as_ref().is_ok_and(|m| m.margins_mm != view.margins_mm) {
+                        continue;
+                    }
                     match &result {
                         Ok(m) if view.announce == Some(id) => ui.set_status(
                             format!(
-                                "Lesion {id}: {:.1} × {:.1} mm. The outline is what was measured, the white line its long axis.",
-                                m.long_axis_mm, m.short_axis_mm
+                                "Lesion {id}: {} × {:.1} mm. The outline is what was measured, the white line its long axis.",
+                                long_axis_text(m.long_axis_mm, m.spread.as_ref()),
+                                m.short_axis_mm,
                             )
                             .into(),
                         ),
@@ -1329,7 +1399,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     ui.set_version(env!("CARGO_PKG_VERSION").into());
-    ui.set_margins_label(format!("Show margins: CTV +{:.0} mm, PTV +{:.0} mm", MARGINS_MM[0], MARGINS_MM[1]).into());
+    ui.set_margins_label(margins_label(view.borrow().margins_mm).into());
     ui.set_message("Loading…".into());
     let weak = ui.as_weak();
     spawn(&send, &weak, |deliver| {
@@ -1402,7 +1472,7 @@ mod tests {
         let gtv = vec![[3, 5], [7, 5], [5, 3], [5, 7], [4, 4], [4, 6], [6, 4], [6, 6]];
         let square = (0..=10).flat_map(|i| [[0, i], [10, i], [i, 0], [i, 10]]).collect();
         let contours = vec![Contour { margin_mm: 0.0, slice: 2, edge: gtv }, Contour { margin_mm: 10.0, slice: 2, edge: square }];
-        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours };
+        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours, spread: None, margins_mm: [10.0, 0.0] };
         let lesions = [Lesion { id: 1, point: [0.0; 3] }];
         let measured = HashMap::from([(1, Ok(m))]);
         let far = [50.0; 3];
@@ -1430,6 +1500,14 @@ mod tests {
             assert_eq!(hu_at(&v, 0, 3.5, 0.0), None);
             assert_eq!(hu_at(&v, 0, -0.5, 0.0), None);
         }
+    }
+
+    #[test]
+    fn a_margin_of_zero_draws_no_ring() {
+        assert_eq!(rings([10.0, 10.0]), vec![(0, 10.0), (1, 20.0)]);
+        assert_eq!(rings([0.0, 10.0]), vec![(1, 10.0)]);
+        assert_eq!(rings([10.0, 0.0]), vec![(0, 10.0)]);
+        assert_eq!(rings([0.0, 0.0]), vec![]);
     }
 
     #[test]

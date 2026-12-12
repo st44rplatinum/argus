@@ -1,3 +1,4 @@
+import { SpinBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export struct ChartLine {
@@ -22,6 +23,7 @@ export struct LesionRow {
     size: string,
     volume: string,
     change: string,
+    within: bool,
     seen: bool,
 }
 
@@ -30,6 +32,7 @@ export struct LesionCard {
     colour: color,
     latest: string,
     change: string,
+    within: bool,
     rows: [LesionRow],
 }
 
@@ -66,10 +69,14 @@ export component LesionPanel inherits Rectangle {
     in property <bool> can-edit: true;
     in property <bool> margins;
     in property <string> margins-label;
+    // GTV to CTV, and CTV to PTV, mm
+    in-out property <int> ctv-margin: 10;
+    in-out property <int> ptv-margin: 10;
     callback check(int, int);
     callback toggle-margins();
     callback delete(int);
     callback clear();
+    callback margins-edited(int, int);
 
     background: Theme.surface;
 
@@ -116,6 +123,38 @@ export component LesionPanel inherits Rectangle {
                         }
                     }
                     Small { text: root.margins-label; horizontal-stretch: 1; }
+                }
+            }
+
+            // a SpinBox is at least 128px wide, so one per row
+            if root.cards.length > 0 && root.margins: VerticalLayout {
+                padding-left: 26px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Small { text: "CTV +"; width: 36px; }
+                    SpinBox {
+                        width: 128px;
+                        height: 32px;
+                        minimum: 0;
+                        maximum: 30;
+                        value <=> root.ctv-margin;
+                        edited(v) => { root.margins-edited(v, root.ptv-margin); }
+                    }
+                    Small { text: "mm around the GTV"; color: Theme.text-secondary; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Small { text: "PTV +"; width: 36px; }
+                    SpinBox {
+                        width: 128px;
+                        height: 32px;
+                        minimum: 0;
+                        maximum: 30;
+                        value <=> root.ptv-margin;
+                        edited(v) => { root.margins-edited(root.ctv-margin, v); }
+                    }
+                    Small { text: "mm around the CTV"; color: Theme.text-secondary; }
                 }
             }
 
@@ -181,7 +220,13 @@ export component LesionPanel inherits Rectangle {
                     }
                     Small { text: card.title; font-weight: 600; horizontal-stretch: 1; }
                     Small { text: card.latest; }
-                    Small { text: card.change; width: 48px; horizontal-alignment: right; }
+                    // inside both spreads: noise, greyed
+                    Small {
+                        text: card.change;
+                        width: 48px;
+                        horizontal-alignment: right;
+                        color: card.within ? Theme.text-secondary : Theme.text-primary;
+                    }
                     Rectangle {
                         width: 20px;
                         border-radius: 3px;
@@ -215,7 +260,12 @@ export component LesionPanel inherits Rectangle {
                         Small { text: row.date; width: 76px; color: row.seen ? Theme.text-primary : Theme.text-secondary; }
                         Small { text: row.size; horizontal-stretch: 1; horizontal-alignment: right; color: row.seen ? Theme.text-primary : Theme.text-secondary; }
                         Small { text: row.volume; width: 56px; horizontal-alignment: right; }
-                        Small { text: row.change; width: 44px; horizontal-alignment: right; }
+                        Small {
+                            text: row.change;
+                            width: 44px;
+                            horizontal-alignment: right;
+                            color: row.within ? Theme.text-secondary : Theme.text-primary;
+                        }
                     }
                 }
             }

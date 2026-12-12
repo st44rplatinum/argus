@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::timeline::{Outline, Track};
+use crate::timeline::{Outline, Spread, Track};
 use crate::volume::{Geometry, Volume};
 
 const SERVICE: &str = "http://127.0.0.1:8000";
@@ -63,6 +63,10 @@ pub struct Measured {
     pub outline: Option<Outline>,
     #[serde(default)]
     pub contours: Vec<Contour>,
+    pub spread: Option<Spread>,
+    /// the CTV and PTV margins asked for, set here, not by the service
+    #[serde(skip)]
+    pub margins_mm: [f64; 2],
 }
 
 /// The lesion, or the lesion grown by `margin_mm`, on one slice.
@@ -73,19 +77,24 @@ pub struct Contour {
     pub edge: Vec<[usize; 2]>,
 }
 
-pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: &[f64]) -> Result<Measured> {
+pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: [f64; 2]) -> Result<Measured> {
+    let distances: Vec<f64> = crate::rings(margins_mm).into_iter().map(|(_, mm)| mm).collect();
     let request = json!({
         "study_uid": scan.study_uid,
         "series_uid": scan.series_uid,
         "point": point,
-        "margins_mm": margins_mm,
+        "margins_mm": distances,
     });
     let response = ureq::post(&format!("{SERVICE}/measure"))
         .timeout(Duration::from_secs(120))
         .set("Content-Type", "application/json")
         .send_string(&request.to_string());
     match response {
-        Ok(response) => Ok(serde_json::from_str(&response.into_string()?)?),
+        Ok(response) => {
+            let mut measured: Measured = serde_json::from_str(&response.into_string()?)?;
+            measured.margins_mm = margins_mm;
+            Ok(measured)
+        }
         // the service says why: air, too faint, outside the scan
         Err(ureq::Error::Status(_, response)) => {
             let body: Value = serde_json::from_str(&response.into_string()?).unwrap_or_default();

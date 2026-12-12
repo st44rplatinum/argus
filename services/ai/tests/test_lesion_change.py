@@ -125,6 +125,34 @@ def test_no_margins_still_outlines_every_slice():
     assert "contours" not in measure_lesion(image, (20.0, 20.0, 20.0))
 
 
+def spread_of(image):
+    from app.tasks.lesion_change import spread
+
+    measured = measure_lesion(image, (20.0, 20.0, 20.0))
+    result = spread(image, (20.0, 20.0, 20.0), measured["long_axis_mm"])
+    json.dumps(result)
+    assert result["low_mm"] <= measured["long_axis_mm"] <= result["high_mm"]
+    return result
+
+
+def test_a_sharp_lesion_spreads_little():
+    result = spread_of(liver_with_lesion(0.0)[0])
+    assert result["measured"] == result["tries"] == 9
+    assert result["high_mm"] - result["low_mm"] < 1
+
+
+def test_a_fuzzier_edge_spreads_wider():
+    width = lambda r: r["high_mm"] - r["low_mm"]
+    assert width(spread_of(liver_with_lesion(2.0)[0])) > width(spread_of(liver_with_lesion(0.0)[0]))
+
+
+def test_a_grainy_lesion_spreads_a_little_more():
+    image, _ = liver_with_lesion(0.0)
+    noise = np.random.default_rng(0).normal(0, 20, sitk.GetArrayFromImage(image).shape).astype(np.float32)
+    result = spread_of(sitk.GetImageFromArray(sitk.GetArrayFromImage(image) + noise))
+    assert result["high_mm"] - result["low_mm"] < 3
+
+
 def test_a_cropped_box_measures_as_the_whole_scan():
     from types import SimpleNamespace
 

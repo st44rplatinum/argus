@@ -108,6 +108,8 @@ export component AppWindow inherits Window {
     in property <string> prior-probe-text;
     in property <bool> margins;
     in property <string> margins-label;
+    in-out property <int> ctv-margin: 10;
+    in-out property <int> ptv-margin: 10;
     in property <[LegendItem]> legend;
     property <bool> about-open;
 
@@ -143,6 +145,7 @@ export component AppWindow inherits Window {
     callback probe(int, float, float);
     callback probe-left(int);
     callback toggle-margins();
+    callback margins-edited(int, int);
 
     forward-focus: keys;
 
@@ -265,6 +268,8 @@ export component AppWindow inherits Window {
                         probe-text: root.probe-text;
                         probe(x, y) => { root.probe(0, x, y); }
                         probe-left => { root.probe-left(0); }
+                        // a margin box keeps the keys until the image is clicked
+                        pressed => { keys.focus(); }
                     }
 
                     if root.comparing: Viewport {
@@ -286,6 +291,7 @@ export component AppWindow inherits Window {
                         probe-text: root.prior-probe-text;
                         probe(x, y) => { root.probe(1, x, y); }
                         probe-left => { root.probe-left(1); }
+                        pressed => { keys.focus(); }
                     }
                 }
             }
@@ -303,7 +309,10 @@ export component AppWindow inherits Window {
                 can-edit: root.can-edit;
                 margins: root.margins;
                 margins-label: root.margins-label;
+                ctv-margin <=> root.ctv-margin;
+                ptv-margin <=> root.ptv-margin;
                 toggle-margins => { root.toggle-margins(); }
+                margins-edited(ctv, ptv) => { root.margins-edited(ctv, ptv); }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
                 clear => { root.clear-lesions(); }

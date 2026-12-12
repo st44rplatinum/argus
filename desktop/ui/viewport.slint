@@ -85,6 +85,8 @@ export component Viewport inherits Rectangle {
     // the mouse over the image, in image pixels, and off it
     callback probe(float, float);
     callback probe-left();
+    // any button down on the image
+    callback pressed();
 
     // eov's wheel step
     property <float> zoom-step: 1.3225;
@@ -226,6 +228,7 @@ export component Viewport inherits Rectangle {
         }
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
+                root.pressed();
                 root.last-x = self.mouse-x;
                 root.last-y = self.mouse-y;
                 if e.button == PointerEventButton.left && root.marking {
