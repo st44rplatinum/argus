@@ -22,17 +22,17 @@ for the models.
   that needs no admin rights. Each measurement shows the outline it came from,
   the results copy as a summary for the report, and each patient's lesions,
   rulers and results are still there next time. A lesion is outlined and
-  measured as soon as it is marked, and can show CTV and PTV margins
-  (+10 and +20 mm) around it. Zoom buttons, pan, a ruler, window presets and
-  the HU value under the mouse.
+  measured as soon as it is marked. Each size comes with how much it depends
+  on where the edge is drawn (25.0 ± 1.1 mm), and a change smaller than that
+  is greyed out. CTV and PTV margins, set in mm, can be drawn around each
+  lesion. Zoom buttons, pan, a ruler, window presets and the HU value under
+  the mouse.
 
 ![Desktop app, three lesions tracked through four scans](screenshots/desktop-tracked.png)
 
-![Desktop app, zoomed in with a ruler](screenshots/desktop-ruler.png)
+![Desktop app, CTV and PTV margins around two lesions](screenshots/desktop-margins.png)
 
 ![Similar cases](screenshots/viewer-similar.png)
-
-![Compare with prior](screenshots/viewer-compare.png)
 
 ![Liver atlas](screenshots/liver-atlas.png)
 
@@ -50,6 +50,10 @@ mask it still finds itself first, at 0.96-0.99 against ~0.91 for the next.
 | rigid | 1.19 mm |
 | rigid + B-spline | **1.05 mm** |
 | lesion change measured | **+148%** (true +152%) |
+
+**How sure a size is.** A test lesion measured nine ways (the edge drawn
+nearer or further, the click moved 2 mm) reads 18.2-18.9 mm with a sharp
+edge, and 16.6-18.9 mm with the edge blurred by 2 mm.
 
 **Anomaly detection**, liver, 13 test scans with 13 planted lesions, tuned for
 about 1 false alarm per scan:
