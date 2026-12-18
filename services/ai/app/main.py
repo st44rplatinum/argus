@@ -7,6 +7,7 @@ work that takes minutes — which is everything once a real model is involved.
 from __future__ import annotations
 
 import json
+import os
 from contextlib import asynccontextmanager
 from functools import lru_cache
 
@@ -345,6 +346,19 @@ def create_job(request: SegmentRequest):
         )
 
     return {**jobs.submit_job(payload), "cached": False}
+
+
+class ImportRequest(BaseModel):
+    folder: str
+
+
+@app.post("/import")
+def import_scans(request: ImportRequest):
+    """Anonymise and store the CT images in a folder. Never cached: the folder may have changed."""
+    if not os.path.isdir(request.folder):
+        raise HTTPException(422, "no such folder")
+    # folder names are often patient names, so the folder is not saved with the job
+    return jobs.submit_job({"model": "import", "dicomweb_url": DICOMWEB_URL}, {"folder": request.folder})
 
 
 @app.get("/jobs")

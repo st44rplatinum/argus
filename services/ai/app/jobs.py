@@ -12,6 +12,8 @@ jobs = {}
 job_queue = queue.Queue()
 running_processes = {}
 jobs_lock = threading.Lock()
+# what a job needs but must not be written down, such as an import's folder
+unsaved = {}
 
 TERMINAL = {"done", "failed", "cancelled"}
 
@@ -114,8 +116,10 @@ def mark_cancelled(job_id):
     )
 
 
-def submit_job(request):
+def submit_job(request, unsaved_parts=None):
     job = create_job(request)
+    if unsaved_parts:
+        unsaved[job["id"]] = unsaved_parts
     job_queue.put(job["id"])
     return job
 

@@ -1,6 +1,7 @@
 //! Talks to the Python service.
 
 use std::io::Read;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::import::Imported;
 use crate::timeline::{Outline, Spread, Track};
 use crate::volume::{Geometry, Volume};
 
@@ -105,8 +107,17 @@ pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: [f64; 2]) -> Result<Mea
 }
 
 /// Submit a job and wait for it, telling `stage` what it is doing.
-fn run_job(request: Value, mut stage: impl FnMut(&str)) -> Result<Value> {
-    let body = ureq::post(&format!("{SERVICE}/jobs"))
+fn run_job(request: Value, stage: impl FnMut(&str)) -> Result<Value> {
+    run_at("/jobs", request, stage)
+}
+
+/// Anonymise and store the CT slices in a folder.
+pub fn import(folder: &Path, stage: impl FnMut(&str)) -> Result<Imported> {
+    Ok(serde_json::from_value(run_at("/import", json!({"folder": folder}), stage)?)?)
+}
+
+fn run_at(path: &str, request: Value, mut stage: impl FnMut(&str)) -> Result<Value> {
+    let body = ureq::post(&format!("{SERVICE}{path}"))
         .timeout(Duration::from_secs(30))
         .set("Content-Type", "application/json")
         .send_string(&request.to_string())?

@@ -53,6 +53,7 @@ export component AppWindow inherits Window {
 
     in property <bool> patient-open;
     in property <[RailItem]> patients;
+    in property <bool> importing;
     in property <[RailItem]> scans;
     in property <string> patient-id;
     in property <string> patient-detail;
@@ -123,6 +124,7 @@ export component AppWindow inherits Window {
     callback maximize();
     callback close-window();
     callback open-patient(int);
+    callback import-scans();
     callback back();
     callback pick-scan(int);
     callback loaded();
@@ -194,7 +196,9 @@ export component AppWindow inherits Window {
                 patient-id: root.patient-id;
                 patient-detail: root.patient-detail;
                 compare: root.compare;
+                importing: root.importing;
                 open-patient(i) => { root.open-patient(i); }
+                import-scans => { root.import-scans(); }
                 back => { root.back(); }
                 pick-scan(i) => { root.pick-scan(i); }
             }
