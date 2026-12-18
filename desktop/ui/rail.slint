@@ -58,7 +58,9 @@ export component Rail inherits Rectangle {
     in property <string> patient-id;
     in property <string> patient-detail;
     in property <int> compare: -1;
+    in property <bool> importing;
     callback open-patient(int);
+    callback import-scans();
     callback back();
     callback pick-scan(int);
 
@@ -78,6 +80,22 @@ export component Rail inherits Rectangle {
                 for patient[i] in root.patients: Row {
                     item: patient;
                     clicked => { root.open-patient(i); }
+                }
+            }
+            if !root.patient-open: Rectangle {
+                height: 36px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: import-touch.has-hover && !root.importing ? Theme.surface-hover : transparent;
+
+                import-touch := TouchArea {
+                    enabled: !root.importing;
+                    clicked => { root.import-scans(); }
+                }
+                Text {
+                    text: root.importing ? "Importing…" : "+  Import scans";
+                    color: root.importing ? Theme.text-secondary : Theme.accent;
                 }
             }
 

@@ -25,6 +25,7 @@ TASKS = {
     "register": "registration",
     "lesion_change": "lesion_change",
     "track": "track",
+    "import": "import_scans",
 }
 
 _worker_thread = None
@@ -72,6 +73,7 @@ def _drain(progress_queue, job_id):
 
 def _run_one(job_id):
     job = jobs.get_job(job_id)
+    unsaved = jobs.unsaved.pop(job_id, {})
 
     # Cancelled while it sat in the queue.
     if job is None or job["status"] != "queued":
@@ -82,7 +84,8 @@ def _run_one(job_id):
     progress_queue = multiprocessing.Queue()
     result_queue = multiprocessing.Queue()
 
-    model = job["request"].get("model", "threshold")
+    request = {**job["request"], **unsaved}
+    model = request.get("model", "threshold")
     task = TASKS.get(model)
     if task is None:
         jobs.mark_failed(job_id, f"unknown model: {model}")
@@ -90,7 +93,7 @@ def _run_one(job_id):
 
     process = multiprocessing.Process(
         target=_child,
-        args=(task, job["request"], progress_queue, result_queue),
+        args=(task, request, progress_queue, result_queue),
         # Not daemonic: nnU-Net inside TotalSegmentator starts its own pool,
         # and daemonic processes may not have children. stop_all() does the
         # cleanup daemon=True used to.

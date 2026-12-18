@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod folder;
+mod import;
 mod launch;
 mod service;
 mod space;
@@ -14,6 +16,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 use service::{Margins, Measured, Scan};
@@ -95,6 +98,7 @@ struct View {
     margin_cells: [Rc<VecModel<i32>>; 2],
     /// the mouse over each viewport, image pixels
     probes: [Option<(f32, f32)>; 2],
+    importing: bool,
 }
 
 /// What a loading thread sends back. Each carries what it was for, so an
@@ -110,6 +114,9 @@ enum Loaded {
     Native(String, anyhow::Result<Volume>),
     /// scan, lesion number, its point, and what was measured there
     Measured(String, usize, [f64; 3], anyhow::Result<Measured>),
+    ImportStage(String),
+    /// None when no folder was picked
+    Imported(anyhow::Result<Option<import::Imported>>),
 }
 
 pub fn pretty_date(d: &str) -> String {
@@ -868,6 +875,7 @@ fn main() -> anyhow::Result<()> {
         margins_mm: [[10.0; 6]; 2],
         margin_cells: [Rc::new(VecModel::from(vec![10; 6])), Rc::new(VecModel::from(vec![10; 6]))],
         probes: [None, None],
+        importing: false,
     }));
 
     // Loading happens on other threads, so the window never freezes.
@@ -1260,6 +1268,39 @@ fn main() -> anyhow::Result<()> {
     let weak = ui.as_weak();
     let state = view.clone();
     let sender = send.clone();
+    ui.on_import_scans(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        if view.importing {
+            return;
+        }
+        view.importing = true;
+        ui.set_importing(true);
+        ui.set_status("Pick the folder with the CT scans. Everything in it is anonymised before it is stored.".into());
+        let owner = ui
+            .window()
+            .with_winit_window(|w| match w.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        spawn(&sender, &ui.as_weak(), move |deliver| {
+            let Some(folder) = folder::pick(owner, "Folder with the CT scans to import") else {
+                deliver(Loaded::Imported(Ok(None)));
+                return;
+            };
+            deliver(Loaded::ImportStage("starting".into()));
+            let imported = service::import(&folder, |stage| deliver(Loaded::ImportStage(stage.into())));
+            if imported.is_ok() {
+                deliver(Loaded::Scans(service::scans()));
+            }
+            deliver(Loaded::Imported(imported.map(Some)));
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
     ui.on_loaded(move || {
         let ui = weak.unwrap();
         while let Ok(loaded) = received.try_recv() {
@@ -1270,7 +1311,19 @@ fn main() -> anyhow::Result<()> {
                 Loaded::Scans(Ok(scans)) => {
                     view.scans = scans;
                     show_patients(&ui, &view);
-                    ui.set_message("Pick a patient on the left".into());
+                    if view.patient.is_empty() {
+                        ui.set_message("Pick a patient on the left".into());
+                    }
+                }
+                Loaded::ImportStage(stage) => ui.set_status(import::stage(&stage).into()),
+                Loaded::Imported(result) => {
+                    view.importing = false;
+                    ui.set_importing(false);
+                    match result {
+                        Ok(Some(imported)) => ui.set_status(import::text(&imported).into()),
+                        Ok(None) => ui.set_status("".into()),
+                        Err(e) => ui.set_status(format!("Import failed: {e:#}").into()),
+                    }
                 }
                 Loaded::Starting(stage) => ui.set_message(stage.into()),
                 Loaded::Scans(Err(e)) => {
