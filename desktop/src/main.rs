@@ -14,9 +14,9 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use slint::winit_030::WinitWindowAccessor;
-use slint::{Color, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
+use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
-use service::{Contour, Measured, Scan};
+use service::{Margins, Measured, Scan};
 use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Spread, Track, change, summary, within};
 use volume::{Volume, Window};
@@ -47,6 +47,7 @@ const PRESETS: [Window; 4] = [
 ];
 
 // CTV and PTV, drawn as plain margins around the GTV
+const RINGS: [&str; 2] = ["CTV", "PTV"];
 const MARGIN_COLOURS: [[u8; 3]; 2] = [[0xfd, 0xe0, 0x47], [0x67, 0xe8, 0xf9]];
 
 fn ui_colour(c: [u8; 3]) -> Color {
@@ -89,8 +90,9 @@ struct View {
     /// the lesion just marked, whose size goes in the status bar
     announce: Option<usize>,
     margins: bool,
-    /// GTV to CTV, and CTV to PTV
-    margins_mm: [f64; 2],
+    margins_mm: Margins,
+    /// the same numbers in the boxes of the panel
+    margin_cells: [Rc<VecModel<i32>>; 2],
     /// the mouse over each viewport, image pixels
     probes: [Option<(f32, f32)>; 2],
 }
@@ -198,12 +200,10 @@ fn hu_at(volume: &Volume, slice: usize, x: f32, y: f32) -> Option<i16> {
 fn legend(view: &View) -> ModelRc<LegendItem> {
     let shown = view.margins && view.measured.values().any(|m| m.as_ref().is_ok_and(|m| !m.contours.is_empty()));
     let items = if shown {
-        rings(view.margins_mm)
-            .into_iter()
-            .map(|(i, _)| LegendItem {
-                text: format!("{} +{:.0} mm", ["CTV", "PTV"][i], view.margins_mm[i]).into(),
-                colour: ui_colour(MARGIN_COLOURS[i]),
-            })
+        // a ring with no margin is the one inside it, and isn't drawn
+        (0..2)
+            .filter(|i| view.margins_mm[*i].iter().any(|mm| *mm > 0.0))
+            .map(|i| LegendItem { text: ring_text(i, &view.margins_mm[i]).into(), colour: ui_colour(MARGIN_COLOURS[i]) })
             .collect()
     } else {
         vec![]
@@ -211,8 +211,35 @@ fn legend(view: &View) -> ModelRc<LegendItem> {
     model(items)
 }
 
-fn margins_label(m: [f64; 2]) -> String {
-    format!("Show margins: CTV +{:.0} mm, PTV +{:.0} mm", m[0], m[1])
+/// "CTV +10 mm", or "PTV +6–10 mm" when the directions differ.
+fn ring_text(ring: usize, mm: &[f64; 6]) -> String {
+    let low = mm.iter().copied().fold(f64::MAX, f64::min);
+    let high = mm.iter().copied().fold(0.0, f64::max);
+    let range = if low == high { format!("{high:.0}") } else { format!("{low:.0}–{high:.0}") };
+    format!("{} +{range} mm", RINGS[ring])
+}
+
+fn margins_label(m: &Margins) -> String {
+    format!("Show margins: {}, {}", ring_text(0, &m[0]), ring_text(1, &m[1]))
+}
+
+/// Set the margins, in the panel too, and measure every lesion with them.
+fn change_margins(ui: &AppWindow, view: &mut View, margins: Margins, send: &Sender<Loaded>) {
+    view.margins_mm = margins;
+    ui.set_margins_label(margins_label(&margins).into());
+    for (cells, six) in view.margin_cells.iter().zip(&margins) {
+        for (i, mm) in six.iter().enumerate() {
+            // one by one: a new list would rebuild the boxes, and the one being
+            // typed in would lose the keys
+            if cells.row_data(i) != Some(*mm as i32) {
+                cells.set_row_data(i, *mm as i32);
+            }
+        }
+    }
+    // the rings come back at the new size about a second later
+    measure(view, view.lesions.clone(), send, &ui.as_weak());
+    show(ui, view);
+    panel(ui, view);
 }
 
 /// Measure lesions on the current scan, one after another, off the window's thread.
@@ -275,7 +302,7 @@ fn marked_at(lesions: &[Lesion], measured: &HashMap<usize, Result<Measured, Stri
         // a second click before the first is measured
         let near = (0..3).map(|k| (l.point[k] - point[k]).powi(2)).sum::<f64>().sqrt() < 3.0;
         let Some(Ok(m)) = measured.get(&l.id) else { return near };
-        let gtv = m.contours.iter().filter(|c| c.margin_mm == 0.0).map(|c| (c.slice, &c.edge));
+        let gtv = m.contours.iter().filter(|c| c.ring == "GTV").map(|c| (c.slice, &c.edge));
         let mut edges = gtv.chain(m.outline.iter().map(|o| (o.slice, &o.edge)));
         near || edges.any(|(s, edge)| s == slice && inside(edge, row, column))
     });
@@ -308,20 +335,16 @@ fn show(ui: &AppWindow, view: &View) {
         let tracked = view.track.as_ref().and_then(|t| t.lesions.iter().find(|l| l.id == lesion.id)?.at(current_date)?.outline.clone());
         let outline = tracked.or_else(|| quick?.outline.clone());
         if let (true, Some(quick)) = (view.margins, quick) {
-            let mut here: Vec<&Contour> = quick.contours.iter().filter(|c| c.slice == view.slice).collect();
+            let here = |ring: &str| quick.contours.iter().find(|c| c.slice == view.slice && c.ring == ring);
             // widest first, so the lesion's own outline ends on top
-            here.sort_by(|a, b| b.margin_mm.total_cmp(&a.margin_mm));
-            let rings = rings(view.margins_mm);
-            for c in &here {
-                // an old size, until the new one comes
-                let shade = match rings.iter().find(|(_, mm)| *mm == c.margin_mm) {
-                    Some((i, _)) => MARGIN_COLOURS[*i],
-                    None if c.margin_mm == 0.0 => colour(lesion.id),
-                    None => continue,
-                };
-                paint_edge(&mut rgba, current, &c.edge, shade);
+            for i in [1, 0] {
+                // rings of an old size are not drawn; the new ones are on their way
+                if let (true, Some(c)) = (quick.margins_mm == view.margins_mm, here(RINGS[i])) {
+                    paint_edge(&mut rgba, current, &c.edge, MARGIN_COLOURS[i]);
+                }
             }
-            if let Some(gtv) = here.iter().find(|c| c.margin_mm == 0.0) {
+            if let Some(gtv) = here("GTV") {
+                paint_edge(&mut rgba, current, &gtv.edge, colour(lesion.id));
                 drawn.push((lesion.id, Outline { slice: view.slice, edge: gtv.edge.clone(), long_axis: vec![] }));
             }
         }
@@ -391,19 +414,6 @@ fn days(date: &str) -> f64 {
     let yoe = y - era * 400;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) as f64
-}
-
-/// The rings to draw: (0 for CTV or 1 for PTV, mm from the GTV). A margin
-/// of 0 is the ring inside it, so it is left out.
-fn rings(m: [f64; 2]) -> Vec<(usize, f64)> {
-    let mut result = Vec::new();
-    if m[0] > 0.0 {
-        result.push((0, m[0]));
-    }
-    if m[1] > 0.0 {
-        result.push((1, m[0] + m[1]));
-    }
-    result
 }
 
 /// "25.0 ± 0.4", or "25.0" without a spread.
@@ -855,7 +865,8 @@ fn main() -> anyhow::Result<()> {
         measured: HashMap::new(),
         announce: None,
         margins: false,
-        margins_mm: [10.0, 10.0],
+        margins_mm: [[10.0; 6]; 2],
+        margin_cells: [Rc::new(VecModel::from(vec![10; 6])), Rc::new(VecModel::from(vec![10; 6]))],
         probes: [None, None],
     }));
 
@@ -1061,13 +1072,33 @@ fn main() -> anyhow::Result<()> {
     ui.on_margins_edited(move |ctv, ptv| {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
-        view.margins_mm = [ctv.max(0) as f64, ptv.max(0) as f64];
-        ui.set_margins_label(margins_label(view.margins_mm).into());
-        // the rings come back at the new size about a second later
-        let lesions = view.lesions.clone();
-        measure(&view, lesions, &sender, &ui.as_weak());
-        show(&ui, &view);
-        panel(&ui, &view);
+        change_margins(&ui, &mut view, [[ctv as f64; 6], [ptv as f64; 6]], &sender);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_margin_edited(move |ring, direction, mm| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let mut margins = view.margins_mm;
+        margins[ring as usize][direction as usize] = mm as f64;
+        change_margins(&ui, &mut view, margins, &sender);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_toggle_each_way(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let each_way = !ui.get_each_way();
+        ui.set_each_way(each_way);
+        // back to one number: all six become the one shown
+        let margins = [[ui.get_ctv_margin() as f64; 6], [ui.get_ptv_margin() as f64; 6]];
+        if !each_way && margins != view.margins_mm {
+            change_margins(&ui, &mut view, margins, &sender);
+        }
     });
 
     let weak = ui.as_weak();
@@ -1399,7 +1430,9 @@ fn main() -> anyhow::Result<()> {
     });
 
     ui.set_version(env!("CARGO_PKG_VERSION").into());
-    ui.set_margins_label(margins_label(view.borrow().margins_mm).into());
+    ui.set_margins_label(margins_label(&view.borrow().margins_mm).into());
+    ui.set_ctv_each(view.borrow().margin_cells[0].clone().into());
+    ui.set_ptv_each(view.borrow().margin_cells[1].clone().into());
     ui.set_message("Loading…".into());
     let weak = ui.as_weak();
     spawn(&send, &weak, |deliver| {
@@ -1415,7 +1448,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::Model;
+    use service::Contour;
     use volume::Geometry;
 
     fn volume(orientation: [f64; 6]) -> Volume {
@@ -1471,8 +1504,8 @@ mod tests {
         // a ring around (5, 5) on slice 2, and a 10 mm margin as a square around that
         let gtv = vec![[3, 5], [7, 5], [5, 3], [5, 7], [4, 4], [4, 6], [6, 4], [6, 6]];
         let square = (0..=10).flat_map(|i| [[0, i], [10, i], [i, 0], [i, 10]]).collect();
-        let contours = vec![Contour { margin_mm: 0.0, slice: 2, edge: gtv }, Contour { margin_mm: 10.0, slice: 2, edge: square }];
-        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours, spread: None, margins_mm: [10.0, 0.0] };
+        let contours = vec![Contour { ring: "GTV".into(), slice: 2, edge: gtv }, Contour { ring: "CTV".into(), slice: 2, edge: square }];
+        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours, spread: None, margins_mm: [[10.0; 6], [0.0; 6]] };
         let lesions = [Lesion { id: 1, point: [0.0; 3] }];
         let measured = HashMap::from([(1, Ok(m))]);
         let far = [50.0; 3];
@@ -1503,11 +1536,10 @@ mod tests {
     }
 
     #[test]
-    fn a_margin_of_zero_draws_no_ring() {
-        assert_eq!(rings([10.0, 10.0]), vec![(0, 10.0), (1, 20.0)]);
-        assert_eq!(rings([0.0, 10.0]), vec![(1, 10.0)]);
-        assert_eq!(rings([10.0, 0.0]), vec![(0, 10.0)]);
-        assert_eq!(rings([0.0, 0.0]), vec![]);
+    fn a_margin_says_its_range_when_the_directions_differ() {
+        assert_eq!(ring_text(0, &[10.0; 6]), "CTV +10 mm");
+        assert_eq!(ring_text(1, &[10.0, 10.0, 10.0, 6.0, 10.0, 10.0]), "PTV +6–10 mm");
+        assert_eq!(ring_text(1, &[0.0; 6]), "PTV +0 mm");
     }
 
     #[test]

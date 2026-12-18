@@ -110,6 +110,9 @@ export component AppWindow inherits Window {
     in property <string> margins-label;
     in-out property <int> ctv-margin: 10;
     in-out property <int> ptv-margin: 10;
+    in property <bool> each-way;
+    in property <[int]> ctv-each;
+    in property <[int]> ptv-each;
     in property <[LegendItem]> legend;
     property <bool> about-open;
 
@@ -146,6 +149,8 @@ export component AppWindow inherits Window {
     callback probe-left(int);
     callback toggle-margins();
     callback margins-edited(int, int);
+    callback margin-edited(int, int, int);
+    callback toggle-each-way();
 
     forward-focus: keys;
 
@@ -312,7 +317,12 @@ export component AppWindow inherits Window {
                 ctv-margin <=> root.ctv-margin;
                 ptv-margin <=> root.ptv-margin;
                 toggle-margins => { root.toggle-margins(); }
+                each-way: root.each-way;
+                ctv-each: root.ctv-each;
+                ptv-each: root.ptv-each;
                 margins-edited(ctv, ptv) => { root.margins-edited(ctv, ptv); }
+                margin-edited(ring, side, mm) => { root.margin-edited(ring, side, mm); }
+                toggle-each-way => { root.toggle-each-way(); }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
                 clear => { root.clear-lesions(); }

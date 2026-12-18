@@ -55,6 +55,10 @@ pub fn volume(study_uid: &str, series_uid: &str) -> Result<Volume> {
     Volume::from_bytes(geometry, &bytes)
 }
 
+/// mm from the GTV to the CTV, then from the CTV to the PTV, each to the
+/// right, left, front, back, head and feet.
+pub type Margins = [[f64; 6]; 2];
+
 /// One lesion measured in one scan, as Track would, and grown by margins.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Measured {
@@ -64,26 +68,25 @@ pub struct Measured {
     #[serde(default)]
     pub contours: Vec<Contour>,
     pub spread: Option<Spread>,
-    /// the CTV and PTV margins asked for, set here, not by the service
+    /// the margins asked for, set here, not by the service
     #[serde(skip)]
-    pub margins_mm: [f64; 2],
+    pub margins_mm: Margins,
 }
 
-/// The lesion, or the lesion grown by `margin_mm`, on one slice.
+/// One ring on one slice: "GTV" is the lesion itself, then "CTV" and "PTV".
 #[derive(Debug, Clone, Deserialize)]
 pub struct Contour {
-    pub margin_mm: f64,
+    pub ring: String,
     pub slice: usize,
     pub edge: Vec<[usize; 2]>,
 }
 
-pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: [f64; 2]) -> Result<Measured> {
-    let distances: Vec<f64> = crate::rings(margins_mm).into_iter().map(|(_, mm)| mm).collect();
+pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: Margins) -> Result<Measured> {
     let request = json!({
         "study_uid": scan.study_uid,
         "series_uid": scan.series_uid,
         "point": point,
-        "margins_mm": distances,
+        "margins_mm": margins_mm,
     });
     let response = ureq::post(&format!("{SERVICE}/measure"))
         .timeout(Duration::from_secs(120))

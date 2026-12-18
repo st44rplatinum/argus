@@ -53,8 +53,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     NotSeen is raised when there isn't one, as for a lesion that is new.
 
     `edge` is where between the surroundings (0) and the lesion (1) its edge
-    is drawn. With `margins_mm`, even empty, also its outline on every slice, and the
-    outlines of it grown by each margin (a CTV or PTV drawn around the GTV).
+    is drawn. With `margins_mm`, even empty, also its outline on every slice, and
+    the CTV and PTV around it (see _contours).
     """
     import numpy as np
     import SimpleITK as sitk
@@ -120,7 +120,7 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
         "outline": _outline(mask, axes, lower),
     }
     if margins_mm is not None:
-        result["contours"] = _contours(mask, lower, spacing, size, margins_mm)
+        result["contours"] = _contours(mask, lower, spacing, size, margins_mm, image.GetDirection())
     return result
 
 
@@ -146,28 +146,77 @@ def spread(image, point, long_axis_mm, like=None):
     return {"low_mm": min(values), "high_mm": max(values), "tries": len(tries) + 1, "measured": len(values)}
 
 
-def _contours(mask, lower, spacing, size, margins_mm):
-    """The lesion's outline on each slice, and grown by each margin in 3D.
+def _sides(direction, margins):
+    """Six margins (R, L, A, P, S, I) as (plus, minus) mm along each array axis (z, y, x).
 
+    `direction` is the image's: column k is where index axis k points in the
+    patient, +x left, +y back, +z head. Scans can be stored flipped, so its
+    sign says which side a higher index is on.
+    """
+    import numpy as np
+
+    right, left, front, back, head, feet = (float(m) for m in margins)
+    # the same all round needs no directions, so a tilted scan can have it
+    if len(set(margins)) == 1:
+        return [(right, right)] * 3
+
+    towards = [(left, right), (back, front), (head, feet)]
+    columns = np.asarray(direction, dtype=float).reshape(3, 3).T
+    sides = []
+    for column in columns[::-1]:
+        axis = int(np.argmax(np.abs(column)))
+        if abs(column[axis]) < 0.999:
+            raise ValueError("this scan is tilted, so margins must be the same in every direction")
+        plus, minus = towards[axis]
+        sides.append((plus, minus) if column[axis] > 0 else (minus, plus))
+    return sides
+
+
+def _grow(mask, spacing, sides):
+    """Grow a mask by (plus, minus) mm along each array axis, round in between.
+
+    The shape is eight eighths of ellipsoids, a ball when all sides agree.
+    """
+    import numpy as np
+    from scipy import signal
+
+    squares = 0.0
+    for axis, (step, (plus, minus)) in enumerate(zip(spacing, sides)):
+        k = int(np.ceil(max(plus, minus) / step))
+        d = np.arange(-k, k + 1) * step
+        t = np.where(d >= 0, d / max(plus, 1e-6), -d / max(minus, 1e-6))
+        squares = squares + (t**2).reshape([-1 if i == axis else 1 for i in range(3)])
+    # a voxel exactly on the margin is in, whatever the rounding says
+    egg = squares <= 1 + 1e-9
+    # an FFT leaves crumbs everywhere, so not > 0
+    return signal.fftconvolve(mask.astype(np.float32), egg.astype(np.float32), mode="same") > 0.5
+
+
+def _contours(mask, lower, spacing, size, margins_mm, direction):
+    """The lesion's outline on each slice (GTV), and grown in 3D: the CTV from
+    the GTV, the PTV from the CTV.
+
+    `margins_mm` holds up to two lists of six, right, left, front, back, head
+    and feet. A ring whose six are 0 is the one inside it, so it is left out.
     A plain geometric expansion, not cut back at bone or air as a CTV drawn
     by hand would be. `lower`, `spacing` and `size` are (x, y, z).
     """
     import numpy as np
-    from scipy import ndimage
 
     from ..recist import _edge
 
     zyx_spacing = np.asarray(spacing, dtype=float)[::-1]
-    pad = np.ceil(max(margins_mm, default=0.0) / zyx_spacing).astype(int) + 1
-    grown = np.pad(mask, [(int(p), int(p)) for p in pad])
-    # mm from each voxel to the lesion
-    distance = ndimage.distance_transform_edt(~grown, sampling=zyx_spacing) if margins_mm else None
+    rings = [(name, _sides(direction, six)) for name, six in zip(("CTV", "PTV"), margins_mm) if any(six)]
+    furthest = sum((np.max(sides, axis=1) for _, sides in rings), np.zeros(3))
+    pad = np.ceil(furthest / zyx_spacing).astype(int) + 1
+    region = np.pad(mask, [(int(p), int(p)) for p in pad])
     start = np.asarray(lower)[::-1] - pad
     rows, columns = int(size[1]), int(size[0])
 
     contours = []
-    for margin in (0.0, *margins_mm):
-        region = grown if margin == 0 else distance <= margin
+    for name, sides in [("GTV", None), *rings]:
+        if sides:
+            region = _grow(region, zyx_spacing, sides)
         for z in np.flatnonzero(region.any(axis=(1, 2))):
             slice_ = int(z + start[0])
             if not 0 <= slice_ < size[2]:
@@ -175,7 +224,7 @@ def _contours(mask, lower, spacing, size, margins_mm):
             edge = _edge(region[z]) + start[1:]
             inside = (edge[:, 0] >= 0) & (edge[:, 0] < rows) & (edge[:, 1] >= 0) & (edge[:, 1] < columns)
             contours.append({
-                "margin_mm": float(margin),
+                "ring": name,
                 "slice": slice_,
                 "edge": edge[inside].astype(int).tolist(),
             })

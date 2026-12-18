@@ -55,6 +55,92 @@ component Small inherits Text {
     vertical-alignment: center;
 }
 
+component Check inherits Rectangle {
+    in property <bool> checked;
+    in property <string> text;
+    callback clicked();
+
+    height: 24px;
+    border-radius: 3px;
+    background: touch.has-hover ? Theme.surface-hover : transparent;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 4px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : Theme.text-secondary;
+                background: root.checked ? Theme.accent : transparent;
+                Text { text: "✓"; color: #0b1f23; font-size: 11px; font-weight: 700; visible: root.checked; }
+            }
+        }
+        Small { text: root.text; horizontal-stretch: 1; }
+    }
+}
+
+/// One margin in one direction, 0-30 mm.
+component MmCell inherits Rectangle {
+    in property <int> value;
+    callback edited(int);
+
+    width: 32px;
+    height: 24px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.background;
+
+    // typing breaks `text: root.value`, so put it back when the value changes
+    changed value => { input.text = root.value; }
+
+    input := TextInput {
+        text: root.value;
+        input-type: number;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        // over 30 isn't used
+        color: self.text.to-float() <= 30 ? Theme.text-primary : Theme.warning;
+        font-size: 12px;
+        edited => {
+            if self.text.is-float() && self.text.to-float() <= 30 {
+                root.edited(self.text.to-float());
+            }
+        }
+        changed has-focus => {
+            if self.has-focus {
+                // so typing replaces the number
+                self.select-all();
+            } else {
+                // left empty or over 30: show the margin still in use
+                self.text = root.value;
+            }
+        }
+    }
+}
+
+component MmRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <[int]> values;
+    callback edited(int, int);
+
+    spacing: 4px;
+    Small { text: root.name; width: 36px; }
+    for mm[i] in root.values: MmCell {
+        value: mm;
+        edited(v) => { root.edited(i, v); }
+    }
+    Small { text: "mm"; color: Theme.text-secondary; }
+}
+
 /// The lesions, their sizes over time, and the sum.
 export component LesionPanel inherits Rectangle {
     in property <string> hint;
@@ -72,11 +158,17 @@ export component LesionPanel inherits Rectangle {
     // GTV to CTV, and CTV to PTV, mm
     in-out property <int> ctv-margin: 10;
     in-out property <int> ptv-margin: 10;
+    // or one per direction: right, left, front, back, head, feet
+    in property <bool> each-way;
+    in property <[int]> ctv-each;
+    in property <[int]> ptv-each;
     callback check(int, int);
     callback toggle-margins();
     callback delete(int);
     callback clear();
     callback margins-edited(int, int);
+    callback margin-edited(int, int, int);
+    callback toggle-each-way();
 
     background: Theme.surface;
 
@@ -98,36 +190,14 @@ export component LesionPanel inherits Rectangle {
                 }
             }
 
-            if root.cards.length > 0: Rectangle {
-                height: 24px;
-                border-radius: 3px;
-                background: margins-touch.has-hover ? Theme.surface-hover : transparent;
-
-                margins-touch := TouchArea {
-                    clicked => { root.toggle-margins(); }
-                }
-
-                HorizontalLayout {
-                    padding-left: 4px;
-                    spacing: 8px;
-                    Rectangle {
-                        width: 14px;
-                        Rectangle {
-                            width: 14px;
-                            height: 14px;
-                            border-radius: 3px;
-                            border-width: 1px;
-                            border-color: root.margins ? Theme.accent : Theme.text-secondary;
-                            background: root.margins ? Theme.accent : transparent;
-                            Text { text: "✓"; color: #0b1f23; font-size: 11px; font-weight: 700; visible: root.margins; }
-                        }
-                    }
-                    Small { text: root.margins-label; horizontal-stretch: 1; }
-                }
+            if root.cards.length > 0: Check {
+                checked: root.margins;
+                text: root.margins-label;
+                clicked => { root.toggle-margins(); }
             }
 
             // a SpinBox is at least 128px wide, so one per row
-            if root.cards.length > 0 && root.margins: VerticalLayout {
+            if root.cards.length > 0 && root.margins && !root.each-way: VerticalLayout {
                 padding-left: 26px;
                 spacing: 4px;
                 HorizontalLayout {
@@ -155,6 +225,41 @@ export component LesionPanel inherits Rectangle {
                         edited(v) => { root.margins-edited(root.ctv-margin, v); }
                     }
                     Small { text: "mm around the CTV"; color: Theme.text-secondary; }
+                }
+            }
+
+            if root.cards.length > 0 && root.margins && root.each-way: VerticalLayout {
+                padding-left: 26px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    Rectangle { width: 36px; }
+                    for side in ["R", "L", "A", "P", "S", "I"]: Small {
+                        text: side;
+                        width: 32px;
+                        horizontal-alignment: center;
+                        color: Theme.text-secondary;
+                    }
+                    Rectangle { }
+                }
+                MmRow {
+                    name: "CTV +";
+                    values: root.ctv-each;
+                    edited(i, mm) => { root.margin-edited(0, i, mm); }
+                }
+                MmRow {
+                    name: "PTV +";
+                    values: root.ptv-each;
+                    edited(i, mm) => { root.margin-edited(1, i, mm); }
+                }
+            }
+
+            if root.cards.length > 0 && root.margins: HorizontalLayout {
+                padding-left: 22px;
+                Check {
+                    checked: root.each-way;
+                    text: "Different in each direction";
+                    clicked => { root.toggle-each-way(); }
                 }
             }
 

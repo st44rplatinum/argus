@@ -101,17 +101,19 @@ def test_outline_is_in_the_whole_scans_voxels():
     json.dumps(outline)
 
 
+EVEN = lambda mm: [float(mm)] * 6
+
+
 def test_margins_grow_the_outline_by_their_width():
     image, _ = liver_with_lesion(0.0)
-    contours = measure_lesion(image, (20.0, 20.0, 20.0), margins_mm=(5.0,))["contours"]
+    contours = measure_lesion(image, (20.0, 20.0, 20.0), margins_mm=[EVEN(5)])["contours"]
 
-    middle = {c["margin_mm"]: np.asarray(c["edge"]) for c in contours if c["slice"] == 20}
-    for margin, (low, high) in {0.0: (8, 9.5), 5.0: (13, 14.5)}.items():
-        distances = np.hypot(middle[margin][:, 0] - 20, middle[margin][:, 1] - 20)
-        assert np.all((distances >= low) & (distances <= high)), margin
+    middle = {c["ring"]: np.asarray(c["edge"]) for c in contours if c["slice"] == 20}
+    for ring, (low, high) in {"GTV": (8, 9.5), "CTV": (13, 14.5)}.items():
+        distances = np.hypot(middle[ring][:, 0] - 20, middle[ring][:, 1] - 20)
+        assert np.all((distances >= low) & (distances <= high)), ring
     # grown in 3D, so it reaches slices the lesion doesn't
-    slices = lambda m: {c["slice"] for c in contours if c["margin_mm"] == m}
-    assert min(slices(5.0)) == min(slices(0.0)) - 5
+    assert min(slices(contours, "CTV")) == min(slices(contours, "GTV")) - 5
     json.dumps(contours)
 
 
@@ -119,10 +121,106 @@ def test_no_margins_still_outlines_every_slice():
     image, _ = liver_with_lesion(0.0)
     measured = measure_lesion(image, (20.0, 20.0, 20.0), margins_mm=())
 
-    assert {c["margin_mm"] for c in measured["contours"]} == {0.0}
+    assert {c["ring"] for c in measured["contours"]} == {"GTV"}
     # a sphere of radius 9 around slice 20
-    assert {c["slice"] for c in measured["contours"]} == set(range(12, 29))
+    assert slices(measured["contours"], "GTV") == set(range(12, 29))
     assert "contours" not in measure_lesion(image, (20.0, 20.0, 20.0))
+
+
+def slices(contours, ring):
+    return {c["slice"] for c in contours if c["ring"] == ring}
+
+
+CENTRE = (30, 35, 35)
+
+
+def lesion_scan(orientation=(1, 0, 0, 0, 1, 0)):
+    """A 9 mm lesion at slice 30, row 35, column 35 of a 60 x 70 x 70 scan, 1 mm voxels."""
+    from types import SimpleNamespace
+
+    from app.nifti import volume_to_sitk
+
+    z, y, x = np.indices((60, 70, 70))
+    ball = (z - 30) ** 2 + (y - 35) ** 2 + (x - 35) ** 2 <= 81
+    volume = SimpleNamespace(array=np.where(ball, -10.0, 30.0).astype(np.float32), shape=ball.shape,
+                             spacing=(1.0, 1.0, 1.0), origin=(0.0, 0.0, 0.0), orientation=orientation)
+    return volume_to_sitk(volume)
+
+
+def rings_of(image, margins_mm):
+    point = image.TransformIndexToPhysicalPoint(CENTRE[::-1])
+    contours = measure_lesion(image, point, margins_mm=margins_mm)["contours"]
+    json.dumps(contours)
+    return contours, np.asarray(point)
+
+
+def test_six_equal_margins_are_a_plain_distance():
+    from scipy.ndimage import distance_transform_edt
+
+    from app.tasks.lesion_change import _grow
+
+    spacing = (2.0, 0.8, 0.8)
+    z, y, x = np.indices((40, 80, 80))
+    ball = ((z - 20) * 2.0) ** 2 + ((y - 40) * 0.8) ** 2 + ((x - 40) * 0.8) ** 2 <= 81
+    grown = _grow(ball, spacing, [(10.0, 10.0)] * 3)
+    assert np.array_equal(grown, distance_transform_edt(~ball, sampling=spacing) <= 10)
+
+
+# on a flipped scan a higher column is further right and a higher row further front
+@pytest.mark.parametrize("orientation", [(1, 0, 0, 0, 1, 0), (-1, 0, 0, 0, -1, 0)])
+def test_a_smaller_back_margin_lands_at_the_back(orientation):
+    image = lesion_scan(orientation)
+    contours, centre = rings_of(image, [EVEN(0), [10, 10, 10, 6, 10, 10]])
+
+    edge = next(c["edge"] for c in contours if c["ring"] == "PTV" and c["slice"] == 30)
+    away = np.array([image.TransformIndexToPhysicalPoint((column, row, 30)) for row, column in edge]) - centre
+    # patient axes: +x left, +y back. The lesion itself reaches 8 here
+    assert away[:, 0].max() == pytest.approx(18) and away[:, 0].min() == pytest.approx(-18)
+    assert away[:, 1].max() == pytest.approx(14), "back"
+    assert away[:, 1].min() == pytest.approx(-18), "front"
+    assert not slices(contours, "CTV")
+
+
+@pytest.mark.parametrize("orientation, head_is_up", [((1, 0, 0, 0, 1, 0), True), ((1, 0, 0, 0, -1, 0), False)])
+def test_a_head_only_margin_grows_towards_the_head(orientation, head_is_up):
+    contours, _ = rings_of(lesion_scan(orientation), [[0, 0, 0, 0, 10, 0]])
+    assert slices(contours, "GTV") == set(range(22, 39))
+    assert slices(contours, "CTV") == set(range(22, 49) if head_is_up else range(12, 39))
+
+
+def test_each_side_goes_its_own_way():
+    image = lesion_scan()
+    contours, centre = rings_of(image, [[2, 4, 6, 8, 10, 12]])
+    edge = next(c["edge"] for c in contours if c["ring"] == "CTV" and c["slice"] == 30)
+    away = np.array([image.TransformIndexToPhysicalPoint((column, row, 30)) for row, column in edge]) - centre
+    right, left, front, back = -away[:, 0].min(), away[:, 0].max(), -away[:, 1].min(), away[:, 1].max()
+    assert (right, left, front, back) == pytest.approx((10, 12, 14, 16))
+    assert (min(slices(contours, "CTV")), max(slices(contours, "CTV"))) == (22 - 12, 38 + 10)
+
+
+def test_the_ptv_grows_from_the_ctv():
+    contours, _ = rings_of(lesion_scan(), [EVEN(5), [5, 5, 5, 5, 10, 10]])
+    reach = {ring: (min(slices(contours, ring)), max(slices(contours, ring))) for ring in ("GTV", "CTV", "PTV")}
+    assert reach == {"GTV": (22, 38), "CTV": (17, 43), "PTV": (7, 53)}
+
+
+def test_a_tilted_scan_takes_equal_margins_only():
+    image = lesion_scan()
+    image.SetDirection((0.8, 0.6, 0, -0.6, 0.8, 0, 0, 0, 1))
+    contours, _ = rings_of(image, [EVEN(5)])
+    assert slices(contours, "CTV") == set(range(17, 44))
+    with pytest.raises(ValueError, match="tilted"):
+        rings_of(image, [[5, 5, 5, 4, 5, 5]])
+
+
+@pytest.mark.parametrize("margins", [[[10, 10]], [10, 10], [[31] * 6], [[-1] * 6], [[1] * 6] * 3])
+def test_bad_margins_are_refused_before_any_loading(margins):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    request = {"study_uid": "1", "series_uid": "1", "point": [0, 0, 0], "margins_mm": margins}
+    assert TestClient(app).post("/measure", json=request).status_code == 422
 
 
 def spread_of(image):
@@ -168,10 +266,10 @@ def test_a_cropped_box_measures_as_the_whole_scan():
     whole = volume_to_sitk(volume)
     point = whole.TransformIndexToPhysicalPoint((30, 50, 12))
 
-    expected = measure_lesion(whole, point, margins_mm=(10.0,))
+    expected = measure_lesion(whole, point, margins_mm=[[10, 10, 10, 6, 10, 10]])
     image, offset = crop_to_sitk(volume, point, 33.0)
     assert image.GetSize() != whole.GetSize()
-    got = shift(measure_lesion(image, point, margins_mm=(10.0,)), offset)
+    got = shift(measure_lesion(image, point, margins_mm=[[10, 10, 10, 6, 10, 10]]), offset)
 
     assert got["volume_mm3"] == pytest.approx(expected["volume_mm3"])
     assert got["outline"] == expected["outline"]

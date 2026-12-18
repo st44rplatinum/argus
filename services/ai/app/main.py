@@ -236,7 +236,8 @@ class MeasureRequest(BaseModel):
     study_uid: str
     series_uid: str
     point: list[float]
-    margins_mm: list[float] = []
+    # CTV around the GTV, then PTV around the CTV: right, left, front, back, head, feet
+    margins_mm: list[list[float]] = []
 
 
 @app.post("/measure")
@@ -247,19 +248,20 @@ def measure(request: MeasureRequest):
 
     if len(request.point) != 3:
         raise HTTPException(422, "the point is x, y, z")
-    # up to 30 mm each for the CTV and the PTV around it
-    if any(m <= 0 or m > 60 for m in request.margins_mm):
-        raise HTTPException(422, "margins are between 0 and 60 mm")
+    if len(request.margins_mm) > 2 or any(len(six) != 6 for six in request.margins_mm):
+        raise HTTPException(422, "margins are six for the CTV, then six for the PTV")
+    if not all(0 <= m <= 30 for six in request.margins_mm for m in six):
+        raise HTTPException(422, "margins are between 0 and 30 mm")
     try:
         volume = cached_load_series(request.study_uid, request.series_uid)
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
 
     # the 20 mm box measure_lesion grows in, the widest margin, and a little over
-    reach = 20.0 + max(request.margins_mm, default=0.0) + 3.0
+    reach = 20.0 + max((sum(side) for side in zip(*request.margins_mm)), default=0.0) + 3.0
     try:
         image, offset = crop_to_sitk(volume, request.point, reach)
-        measured = measure_lesion(image, request.point, margins_mm=tuple(request.margins_mm))
+        measured = measure_lesion(image, request.point, margins_mm=request.margins_mm)
         measured["spread"] = spread(image, request.point, measured["long_axis_mm"])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
