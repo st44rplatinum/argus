@@ -28,6 +28,7 @@ component WindowButton inherits Rectangle {
 }
 
 export component TitleBar inherits Rectangle {
+    property <bool> buttons: Platform.os != OperatingSystemType.macos;
     callback drag();
     callback minimize();
     callback maximize();
@@ -99,21 +100,22 @@ export component TitleBar inherits Rectangle {
             }
         }
 
-        WindowButton {
+        // on a Mac the frame has them
+        if root.buttons: WindowButton {
             icon: "M 0 5 L 10 5";
             clicked => {
                 root.minimize();
             }
         }
 
-        WindowButton {
+        if root.buttons: WindowButton {
             icon: "M 0 0 L 10 0 L 10 10 L 0 10 Z";
             clicked => {
                 root.maximize();
             }
         }
 
-        WindowButton {
+        if root.buttons: WindowButton {
             icon: "M 0 0 L 10 10 M 10 0 L 0 10";
             hover-color: #e81123;
             clicked => {

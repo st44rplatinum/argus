@@ -125,6 +125,29 @@ powershell -ExecutionPolicy Bypass -File scripts/make_shortcut.ps1
 
 Then double-click Argus on the desktop.
 
+On a Mac, with Rust and Python 3.13. Only lesion tracking has been set up for
+it:
+
+```bash
+python3.13 -m venv .venv
+```
+
+```bash
+.venv/bin/python -m pip install -r services/ai/requirements-desktop.txt highdicom
+```
+
+Download [Orthanc for macOS](https://orthanc.uclouvain.be/downloads/macos/packages/universal/Orthanc-macOS-26.12.0.zip)
+(338 MB), unzip it, and put `Orthanc` and `libOrthancDicomWeb.dylib` in
+`.tooling/orthanc`. If macOS refuses to open them:
+
+```bash
+xattr -d com.apple.quarantine .tooling/orthanc/*
+```
+
+```bash
+cd desktop && cargo run --release
+```
+
 Installer for another computer (needs Inno Setup, and Python's embeddable zip
 in `.tooling`). It carries its own Python with only what tracking needs,
 Orthanc and the test cases, and installs per user:

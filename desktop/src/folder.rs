@@ -1,4 +1,4 @@
-//! The Windows folder picker.
+//! The system's folder picker.
 
 use std::path::PathBuf;
 
@@ -33,6 +33,23 @@ pub fn pick(owner: isize, title: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn pick(_: isize, _: &str) -> Option<PathBuf> {
-    None
+pub fn pick(_: isize, title: &str) -> Option<PathBuf> {
+    // the title goes in as an argument, never as part of the script
+    let script = [
+        "on run argv",
+        "try",
+        "activate",
+        "end try",
+        "POSIX path of (choose folder with prompt (item 1 of argv))",
+        "end run",
+    ];
+    let mut command = std::process::Command::new("osascript");
+    for line in script {
+        command.args(["-e", line]);
+    }
+    let out = command.arg(title).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    // cancelling ends it with an error and no path
+    let path = path.trim_end_matches('\n');
+    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
 }

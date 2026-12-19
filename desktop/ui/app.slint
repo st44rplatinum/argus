@@ -41,7 +41,8 @@ component Button inherits Rectangle {
 export component AppWindow inherits Window {
     title: "Argus";
     icon: @image-url("../icons/argus.png");
-    no-frame: true;
+    // macOS can't resize or minimize a window without its own frame
+    no-frame: Platform.os != OperatingSystemType.macos;
     resize-border-width: 5px;
     min-width: 1000px;
     min-height: 640px;

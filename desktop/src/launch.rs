@@ -1,5 +1,6 @@
 //! Starts Orthanc and the Python service when they aren't running, hidden,
-//! and has Windows close them with Argus, even after a crash.
+//! and has them closed with Argus, even after a crash: by Windows itself, or
+//! on a Mac by a small watcher.
 
 use std::fs::{self, File};
 use std::net::{SocketAddr, TcpStream};
@@ -38,7 +39,7 @@ fn ready() -> bool {
 }
 
 // the installed copy carries its own Python; a checkout has the venv
-const PYTHONS: [&str; 2] = ["python/python.exe", ".venv/Scripts/python.exe"];
+const PYTHONS: [&str; 3] = ["python/python.exe", ".venv/Scripts/python.exe", ".venv/bin/python"];
 
 fn python(root: &Path) -> Option<PathBuf> {
     PYTHONS.iter().map(|p| root.join(p)).find(|p| p.is_file())
@@ -71,6 +72,11 @@ fn start(root: &Path, log: &str, args: &[&str]) -> Result<Child> {
         // a console with no window: job subprocesses inherit it, so none flash up
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        // a group of its own, so whatever it starts can be stopped with it
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
     }
     Ok(command.spawn()?)
 }
@@ -176,15 +182,28 @@ mod job {
 
 #[cfg(not(windows))]
 mod job {
+    use std::process::{Child, Command, Stdio};
+
+    // Cmd+Q ends Argus without coming back from the window's loop, so
+    // something outside it has to do the stopping
+    const WATCH: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 1; done; kill -TERM "-$2" 2>/dev/null"#;
+
     pub struct Job;
 
     impl Job {
         pub fn new() -> Option<Job> {
-            None
+            Some(Job)
         }
 
-        pub fn add(&self, _: &std::process::Child) -> bool {
-            false
+        /// Stop the child, and what it started, once Argus is gone.
+        pub fn add(&self, child: &Child) -> bool {
+            let mut watcher = Command::new("/bin/sh");
+            watcher.args(["-c", WATCH, "argus-watch", &std::process::id().to_string(), &child.id().to_string()]);
+            watcher.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            // not in Argus's group, or Ctrl+C in the terminal would end it too
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut watcher, 0);
+            watcher.spawn().is_ok()
         }
     }
 }

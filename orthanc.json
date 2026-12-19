@@ -3,7 +3,8 @@
   // Paths are relative to this file.
   "Name": "radviewer",
   "StorageDirectory": "orthanc-db",
-  "Plugins": [".tooling/orthanc/OrthancDicomWeb.dll"],
+  // scripts/run_orthanc.py names the Mac's plugin
+  "Plugins": [".tooling/orthanc/${ARGUS_DICOMWEB:-OrthancDicomWeb.dll}"],
 
   // Only this machine can connect. Authentication is off because of that:
   // open this up and authentication goes back on in the same change.

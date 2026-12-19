@@ -1,5 +1,6 @@
 //! Each patient's lesions, rulers and last tracking result, kept between
-//! sessions in %LOCALAPPDATA%\Argus\patients.
+//! sessions in %LOCALAPPDATA%\Argus\patients, or on a Mac in
+//! ~/Library/Application Support/Argus/patients.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,12 @@ pub struct Saved {
 }
 
 fn folder() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Argus").join("patients"))
+    let data = if cfg!(target_os = "macos") {
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
+    } else {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    };
+    Some(data.join("Argus").join("patients"))
 }
 
 fn file(folder: &Path, patient: &str) -> PathBuf {
@@ -64,7 +70,7 @@ pub fn load_in(folder: &Path, patient: &str) -> Option<Saved> {
 }
 
 pub fn save(patient: &str, saved: &Saved) -> Result<()> {
-    save_in(&folder().context("no LOCALAPPDATA folder")?, patient, saved)
+    save_in(&folder().context("no folder to save in")?, patient, saved)
 }
 
 pub fn load(patient: &str) -> Option<Saved> {

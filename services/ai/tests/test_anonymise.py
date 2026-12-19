@@ -12,6 +12,7 @@ from pydicom import dcmread, dcmwrite
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 
+from app import anonymise as module
 from app.anonymise import Links, anonymise, who
 from app.tasks import import_scans
 
@@ -239,3 +240,13 @@ def test_a_missing_folder_is_refused(tmp_path):
 
     response = TestClient(main.app).post("/import", json={"folder": str(tmp_path / "nowhere")})
     assert response.status_code == 422
+
+
+def test_the_links_are_kept_where_each_system_keeps_app_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(module.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    monkeypatch.setattr(module.sys, "platform", "win32")
+    assert module.links_path() == tmp_path / "local" / "Argus" / "import-links.json"
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    assert module.links_path() == tmp_path / "Library" / "Application Support" / "Argus" / "import-links.json"

@@ -1,6 +1,6 @@
-"""Run the local PACS as a plain Windows program, no Docker.
+"""Run the local PACS as a plain program, no Docker.
 
-Orthanc is two files in .tooling/orthanc/ (gitignored). If they are missing,
+Orthanc is two files in .tooling/orthanc/ (gitignored), for Windows or a Mac. If they are missing,
 this prints where to get them. Settings are in orthanc.json.
 
   python scripts/run_orthanc.py
@@ -9,6 +9,7 @@ this prints where to get them. Settings are in orthanc.json.
 from __future__ import annotations
 
 import hashlib
+import os
 import socket
 import subprocess
 import sys
@@ -31,9 +32,20 @@ FILES = {
     ),
 }
 
+# the same versions for a Mac, in one zip with many more plugins
+MAC_ZIP = "https://orthanc.uclouvain.be/downloads/macos/packages/universal/Orthanc-macOS-26.12.0.zip"
+MAC_FILES = ("Orthanc", "libOrthancDicomWeb.dylib")
+
+MAC = sys.platform == "darwin"
+PROGRAM, PLUGIN = MAC_FILES if MAC else FILES
+
 
 def check_files() -> list[str]:
     """What is missing or not the version this was tested with."""
+    if MAC:
+        missing = [name for name in MAC_FILES if not (FOLDER / name).is_file()]
+        # on one line: Argus shows the last line when Orthanc doesn't start
+        return [f"{' and '.join(missing)} missing from {FOLDER}, copy from {MAC_ZIP}"] if missing else []
     problems = []
     for name, (url, sha256) in FILES.items():
         path = FOLDER / name
@@ -61,7 +73,8 @@ def main() -> int:
 
     print(f"Orthanc on http://localhost:{PORT}, Ctrl+C to stop", flush=True)
     try:
-        return subprocess.call([str(FOLDER / "Orthanc.exe"), str(CONFIG)], cwd=ROOT)
+        env = {**os.environ, "ARGUS_DICOMWEB": PLUGIN}
+        return subprocess.call([str(FOLDER / PROGRAM), str(CONFIG)], cwd=ROOT, env=env)
     except KeyboardInterrupt:
         return 0
 

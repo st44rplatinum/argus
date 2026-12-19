@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -60,7 +61,11 @@ EMPTY = ("PatientBirthDate", "PatientSex", "StudyTime", "ReferringPhysicianName"
 
 
 def links_path() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Argus" / "import-links.json"
+    if sys.platform == "darwin":
+        data = Path.home() / "Library" / "Application Support"
+    else:
+        data = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    return data / "Argus" / "import-links.json"
 
 
 class Links:

@@ -100,6 +100,9 @@ export component Viewport inherits Rectangle {
     property <bool> drawing;
     property <length> last-x;
     property <length> last-y;
+    // trackpad scrolling not yet turned into slices
+    property <length> travelled;
+    property <int> slices;
     // the ruler being drawn, image pixels
     property <float> ax;
     property <float> ay;
@@ -212,7 +215,19 @@ export component Viewport inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: root.marking || root.measuring ? MouseCursor.crosshair : root.panning ? MouseCursor.grabbing : MouseCursor.default;
         scroll-event(e) => {
-            if e.delta-y != 0 {
+            if Platform.os == OperatingSystemType.macos {
+                // a trackpad sends many small moves, not one per notch
+                if e.modifiers.control {
+                    root.zoom-at(pow(root.zoom-step, e.delta-y / 60px), self.mouse-x, self.mouse-y);
+                } else {
+                    root.travelled += e.delta-y;
+                    root.slices = root.travelled > 0 ? floor(root.travelled / 12px) : ceil(root.travelled / 12px);
+                    if root.slices != 0 {
+                        root.travelled -= root.slices * 12px;
+                        root.scroll(-root.slices);
+                    }
+                }
+            } else if e.delta-y != 0 {
                 if e.modifiers.control {
                     root.zoom-at(e.delta-y > 0 ? root.zoom-step : 1 / root.zoom-step, self.mouse-x, self.mouse-y);
                 } else {

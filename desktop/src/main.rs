@@ -142,8 +142,16 @@ fn copy(text: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn copy(_: &str) -> anyhow::Result<()> {
-    anyhow::bail!("only on Windows for now")
+fn copy(text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // without a UTF-8 locale pbcopy garbles the ± and ×
+    let mut pbcopy = Command::new("pbcopy").env("LC_CTYPE", "UTF-8").stdin(Stdio::piped()).spawn()?;
+    // the pipe closes at the end of this line, which is when pbcopy stops reading
+    pbcopy.stdin.take().expect("piped").write_all(text.as_bytes())?;
+    anyhow::ensure!(pbcopy.wait()?.success(), "pbcopy failed");
+    Ok(())
 }
 
 /// Colour one pixel of the slice shown, given as a stored (row, column).
@@ -790,11 +798,9 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     ui.set_window_text("".into());
     ui.set_date(pretty_date(&current.study_date).into());
     ui.set_message("Loading…".into());
-    ui.set_status(
-        restored
-            .unwrap_or("Wheel: slices. Ctrl+wheel or the buttons on top: zoom. Drag: pan. Right-drag: window. Double-click: fit.".into())
-            .into(),
-    );
+    let zoom_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let help = format!("Wheel: slices. {zoom_key}+wheel or the buttons on top: zoom. Drag: pan. Right-drag: window. Double-click: fit.");
+    ui.set_status(restored.unwrap_or(help).into());
 
     spawn(send, &ui.as_weak(), move |deliver| {
         let result = service::volume(&current.study_uid, &current.series_uid);
