@@ -49,8 +49,10 @@ def _configure_metric(registration, fixed):
         registration.RANDOM,
     )
 
+    # a fixed seed, so the same two scans always line up the same way
     registration.SetMetricSamplingPercentage(
         0.03,
+        seed=1,
     )
 
     registration.SetMetricFixedMask(body_mask(fixed))
