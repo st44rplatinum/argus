@@ -35,3 +35,13 @@ def test_rigid_maps_fixed_points_to_moving_points():
     for point in ((40.0, 50.0, 30.0), (70.0, 60.0, 60.0), (55.0, 80.0, 45.0)):
         error = np.linalg.norm(np.subtract(found.TransformPoint(point), expected.TransformPoint(point)))
         assert error < 1.0
+
+
+def test_the_same_pair_aligns_the_same_way_twice():
+    fixed = phantom()
+    moving = sitk.Resample(fixed, fixed, sitk.TranslationTransform(3, (6.0, -4.0, 3.0)), sitk.sitkLinear, -1000.0)
+
+    first, second = (register_rigid(fixed, moving).transform for _ in range(2))
+
+    for point in ((40.0, 50.0, 30.0), (70.0, 60.0, 60.0)):
+        assert np.allclose(first.TransformPoint(point), second.TransformPoint(point), atol=0.01)

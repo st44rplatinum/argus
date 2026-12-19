@@ -75,13 +75,6 @@ export component Rail inherits Rectangle {
             spacing: 2px;
 
             if !root.patient-open: Heading { text: "PATIENTS"; height: 28px; vertical-alignment: center; }
-            if !root.patient-open: VerticalLayout {
-                spacing: 2px;
-                for patient[i] in root.patients: Row {
-                    item: patient;
-                    clicked => { root.open-patient(i); }
-                }
-            }
             if !root.patient-open: Rectangle {
                 height: 36px;
                 border-radius: 4px;
@@ -96,6 +89,13 @@ export component Rail inherits Rectangle {
                 Text {
                     text: root.importing ? "Importing…" : "+  Import scans";
                     color: root.importing ? Theme.text-secondary : Theme.accent;
+                }
+            }
+            if !root.patient-open: VerticalLayout {
+                spacing: 2px;
+                for patient[i] in root.patients: Row {
+                    item: patient;
+                    clicked => { root.open-patient(i); }
                 }
             }
 
