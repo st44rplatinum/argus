@@ -53,6 +53,8 @@ class Volume:
     #: reference the exact slices it was computed from.
     sop_uids: tuple[str, ...]
     modality: str
+    #: a dose or an outline belongs on this scan only if it has the same one
+    frame_of_reference_uid: str = ""
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -152,4 +154,5 @@ def assemble(
         series_uid=series_uid,
         sop_uids=tuple(str(d.SOPInstanceUID) for d in ordered),
         modality=str(getattr(ordered[0], "Modality", "")),
+        frame_of_reference_uid=str(getattr(ordered[0], "FrameOfReferenceUID", "")),
     )

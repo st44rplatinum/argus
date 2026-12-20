@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dose;
 mod folder;
 mod import;
 mod launch;
@@ -19,6 +20,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
+use dose::Dose;
 use service::{Margins, Measured, Scan};
 use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Spread, Track, change, summary, within};
@@ -72,6 +74,10 @@ struct View {
     patient: Vec<Scan>,
     compare: Option<usize>,
     current: Option<Volume>,
+    /// the plan's dose for the current scan, if it has one
+    dose: Option<Dose>,
+    /// bumped whenever the current scan changes, so an old dose is dropped
+    dose_request_id: u64,
     /// the prior, aligned onto the current scan's grid
     prior: Option<Volume>,
     slice: usize,
@@ -117,6 +123,8 @@ enum Loaded {
     ImportStage(String),
     /// None when no folder was picked
     Imported(anyhow::Result<Option<import::Imported>>),
+    /// None when the study has no dose
+    DoseLoaded(u64, anyhow::Result<Option<Dose>>),
 }
 
 pub fn pretty_date(d: &str) -> String {
@@ -196,7 +204,22 @@ fn probe_text(view: &View, which: usize) -> String {
         (_, None) => (view.prior.as_ref(), Some(view.slice)),
     };
     let (Some(volume), Some(slice)) = (volume, slice) else { return String::new() };
-    hu_at(volume, slice, x, y).map_or(String::new(), |hu| format!("{hu} HU"))
+    let Some(hu) = hu_at(volume, slice, x, y) else { return String::new() };
+    let mut text = format!("{hu} HU");
+
+    // only on the current scan: the plan wasn't made on the earlier one
+    if which == 0 {
+        if let Some(gy) = view.dose.as_ref().and_then(|dose| dose_at(dose, volume, slice, x, y)) {
+            text.push_str(&format!(" · {gy:.1} Gy"));
+        }
+    }
+    text
+}
+
+/// The dose at the same pixel as the HU: flipped back, then into the patient.
+fn dose_at(dose: &Dose, volume: &Volume, slice: usize, x: f32, y: f32) -> Option<f32> {
+    let (row, column) = volume.geometry.flip(y.floor() as f64, x.floor() as f64);
+    dose.at(volume.geometry.to_patient([slice as f64, row, column]))
 }
 
 /// The value drawn at image pixel (x, y) of a slice as shown.
@@ -801,6 +824,7 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     view.prior = None;
     view.natives.clear();
     view.rulers.clear();
+    view.invalidate_dose();
     reset_lesions(ui, view);
     let restored = restore(view);
     show_scans(ui, view);
@@ -897,6 +921,8 @@ fn main() -> anyhow::Result<()> {
         margin_cells: [Rc::new(VecModel::from(vec![10; 6])), Rc::new(VecModel::from(vec![10; 6]))],
         probes: [None, None],
         importing: false,
+        dose: None,
+        dose_request_id: 0,
     }));
 
     // Loading happens on other threads, so the window never freezes.
@@ -1273,6 +1299,7 @@ fn main() -> anyhow::Result<()> {
         let mut view = state.borrow_mut();
         view.patient.clear();
         view.current = None;
+        view.invalidate_dose();
         view.natives.clear();
         reset_lesions(&ui, &mut view);
         close_compare(&ui, &mut view);
@@ -1359,6 +1386,11 @@ fn main() -> anyhow::Result<()> {
                             ui.set_message("".into());
                             view.slice = volume.slices() / 2;
                             view.current = Some(volume);
+                            view.invalidate_dose();
+                            let (id, scan) = (view.dose_request_id, view.patient[0].clone());
+                            spawn(&sender, &ui.as_weak(), move |deliver| {
+                                deliver(Loaded::DoseLoaded(id, service::dose(&scan.study_uid, &scan.series_uid)));
+                            });
                             // lesions restored from last time get their outlines back
                             let lesions = view.lesions.clone();
                             measure(&view, lesions, &sender, &ui.as_weak());
@@ -1485,6 +1517,19 @@ fn main() -> anyhow::Result<()> {
                     }
                     show(&ui, &view);
                 }
+                Loaded::DoseLoaded(request_id, result) => {
+                    if request_id != view.dose_request_id {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(dose)) => {
+                            view.dose = Some(dose);
+                            ui.set_status("This scan has a dose from its plan. The mouse shows its Gy next to the HU.".into());
+                        }
+                        Ok(None) => {}
+                        Err(error) => ui.set_status(format!("This scan's dose can't be shown: {error:#}").into()),
+                    }
+                }
             }
         }
     });
@@ -1521,10 +1566,33 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+impl View {
+    fn invalidate_dose(&mut self) {
+        self.dose = None;
+        self.dose_request_id += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use service::Contour;
+
+    #[test]
+    fn the_gy_is_read_at_the_same_pixel_as_the_hu() {
+        let grid = |origin, orientation| Geometry { shape: [3, 4, 4], spacing: [3.0, 2.0, 2.0], origin, orientation };
+        let upright = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        // 100 a slice, 10 a row, 1 a column
+        let gy = (0..48).map(|i| ((i / 16) * 100 + (i / 4 % 4) * 10 + i % 4) as f32).collect();
+        let dose = Dose { geometry: grid([0.0, 0.0, 0.0], upright), gy };
+
+        let ct = Volume::from_bytes(grid([0.0, 0.0, 0.0], upright), &[0; 96]).unwrap();
+        assert_eq!(dose_at(&dose, &ct, 1, 2.5, 3.2), Some(132.0));
+
+        // stored turned and shown the right way round: the same spot in the patient
+        let turned = Volume::from_bytes(grid([6.0, 6.0, 0.0], [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]), &[0; 96]).unwrap();
+        assert_eq!(dose_at(&dose, &turned, 1, 2.5, 3.2), Some(132.0));
+    }
     use volume::Geometry;
 
     fn volume(orientation: [f64; 6]) -> Volume {

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::dose::Dose;
 use crate::import::Imported;
 use crate::timeline::{Outline, Spread, Track};
 use crate::volume::{Geometry, Volume};
@@ -174,4 +175,26 @@ pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl F
         "priors": priors,
     });
     Ok(serde_json::from_value(run_job(request, stage)?)?)
+}
+
+/// The plan's dose for a scan. None when its study has none, which is normal.
+pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<Dose>> {
+    let response = get("/dose").query("study_uid", study_uid).query("series_uid", series_uid).call();
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        // there is one, and the service says why it can't be used
+        Err(ureq::Error::Status(_, response)) => {
+            let body: Value = serde_json::from_str(&response.into_string()?).unwrap_or_default();
+            bail!("{}", body["detail"].as_str().unwrap_or("the dose could not be read"))
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let header = response.header("X-Geometry").context("no geometry")?;
+    let geometry: Geometry = serde_json::from_str(header)?;
+
+    let mut bytes = Vec::new();
+    response.into_reader().read_to_end(&mut bytes)?;
+    Ok(Some(Dose::from_bytes(geometry, &bytes)?))
 }

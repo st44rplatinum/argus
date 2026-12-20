@@ -29,6 +29,7 @@ from .config import (
 )
 from .dicom_seg import build_segmentation, store_segmentation
 from .dicomweb import Volume, client_for, load_series
+from .dose import DoseError, NoDose, load_dose
 from .segment import calculate_bounding_box, threshold_segment
 
 
@@ -182,6 +183,35 @@ def volume(study_uid: str, series_uid: str):
     )
     return Response(
         voxels,
+        media_type="application/octet-stream",
+        headers={"X-Geometry": json.dumps(geometry, separators=(",", ":"))},
+    )
+
+
+@app.get("/dose")
+def dose(study_uid: str, series_uid: str):
+    """The plan's dose for the CT on screen, in Gy, on its own grid."""
+    try:
+        ct = cached_load_series(study_uid, series_uid)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
+    if not ct.frame_of_reference_uid:
+        raise HTTPException(422, "the scan has no frame of reference, so no dose can be placed on it")
+    try:
+        loaded = load_dose(client(), study_uid, ct.frame_of_reference_uid)
+    except NoDose as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DoseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    geometry = {
+        "shape": list(loaded.shape),
+        "spacing": list(loaded.spacing),
+        "origin": list(loaded.origin),
+        "orientation": list(loaded.orientation),
+    }
+    return Response(
+        loaded.gy.astype("<f4").tobytes(),
         media_type="application/octet-stream",
         headers={"X-Geometry": json.dumps(geometry, separators=(",", ":"))},
     )
