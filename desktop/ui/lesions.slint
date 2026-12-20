@@ -127,6 +127,47 @@ component MmCell inherits Rectangle {
     }
 }
 
+/// One SD for van Herk's formula. Plain text, so 1,5 works as well as 1.5.
+component SdCell inherits Rectangle {
+    in property <string> value;
+    callback edited(string);
+
+    // as wide as the two boxes of its axis
+    width: 68px;
+    height: 24px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.background;
+
+    input := TextInput {
+        text: root.value;
+        single-line: true;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: Theme.text-primary;
+        font-size: 12px;
+        edited => { root.edited(self.text); }
+        changed has-focus => {
+            if self.has-focus { self.select-all(); }
+        }
+    }
+}
+
+component SdRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <[string]> values;
+    callback edited(int, string);
+
+    spacing: 4px;
+    Small { text: root.name; width: 36px; }
+    for sd[i] in root.values: SdCell {
+        value: sd;
+        edited(text) => { root.edited(i, text); }
+    }
+    Small { text: "mm"; color: Theme.text-secondary; }
+}
+
 component MmRow inherits HorizontalLayout {
     in property <string> name;
     in property <[int]> values;
@@ -162,6 +203,10 @@ export component LesionPanel inherits Rectangle {
     in property <bool> each-way;
     in property <[int]> ctv-each;
     in property <[int]> ptv-each;
+    // van Herk's margin, and the SDs typed for it: right-left, front-back, head-feet
+    in-out property <bool> van-herk-open;
+    in-out property <[string]> systematic;
+    in-out property <[string]> random;
     callback check(int, int);
     callback toggle-margins();
     callback delete(int);
@@ -169,6 +214,7 @@ export component LesionPanel inherits Rectangle {
     callback margins-edited(int, int);
     callback margin-edited(int, int, int);
     callback toggle-each-way();
+    pure callback van-herk(string, string) -> string;
 
     background: Theme.surface;
 
@@ -261,6 +307,60 @@ export component LesionPanel inherits Rectangle {
                     text: "Different in each direction";
                     clicked => { root.toggle-each-way(); }
                 }
+            }
+
+            if root.cards.length > 0 && root.margins: HorizontalLayout {
+                padding-left: 22px;
+                Check {
+                    checked: root.van-herk-open;
+                    text: "Work out van Herk's PTV margin";
+                    clicked => { root.van-herk-open = !root.van-herk-open; }
+                }
+            }
+
+            if root.cards.length > 0 && root.margins && root.van-herk-open: VerticalLayout {
+                padding-left: 26px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    Rectangle { width: 36px; }
+                    for axis in ["R–L", "A–P", "S–I"]: Small {
+                        text: axis;
+                        width: 68px;
+                        horizontal-alignment: center;
+                        color: Theme.text-secondary;
+                    }
+                    Rectangle { }
+                }
+                SdRow {
+                    name: "Σ";
+                    values: root.systematic;
+                    edited(i, text) => { root.systematic[i] = text; }
+                }
+                SdRow {
+                    name: "σ";
+                    values: root.random;
+                    edited(i, text) => { root.random[i] = text; }
+                }
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 4px;
+                    Small { text: "PTV ≥"; width: 36px; }
+                    for sd[i] in root.systematic: Small {
+                        text: root.van-herk(sd, root.random[i]);
+                        width: 68px;
+                        horizontal-alignment: center;
+                        font-weight: 600;
+                    }
+                    Small { text: "mm"; color: Theme.text-secondary; }
+                }
+            }
+            // not in the block above: wrapped text in there gets the wrong height
+            if root.cards.length > 0 && root.margins && root.van-herk-open: Text {
+                text: "2.5 Σ + 0.7 σ, from your department's own set-up errors: Σ systematic, σ random. It's a lower limit, and too low when σ is over 4 mm. It doesn't change the PTV above.";
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
             }
 
             if root.hint != "": Text {

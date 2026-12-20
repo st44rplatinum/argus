@@ -114,6 +114,10 @@ export component AppWindow inherits Window {
     in property <bool> each-way;
     in property <[int]> ctv-each;
     in property <[int]> ptv-each;
+    // kept here, so they are still there in the next patient
+    property <bool> van-herk-open;
+    property <[string]> systematic: ["", "", ""];
+    property <[string]> random: ["", "", ""];
     in property <[LegendItem]> legend;
     property <bool> about-open;
 
@@ -153,6 +157,7 @@ export component AppWindow inherits Window {
     callback margins-edited(int, int);
     callback margin-edited(int, int, int);
     callback toggle-each-way();
+    pure callback van-herk(string, string) -> string;
 
     forward-focus: keys;
 
@@ -327,6 +332,10 @@ export component AppWindow inherits Window {
                 margins-edited(ctv, ptv) => { root.margins-edited(ctv, ptv); }
                 margin-edited(ring, side, mm) => { root.margin-edited(ring, side, mm); }
                 toggle-each-way => { root.toggle-each-way(); }
+                van-herk-open <=> root.van-herk-open;
+                systematic <=> root.systematic;
+                random <=> root.random;
+                van-herk(systematic, random) => { root.van-herk(systematic, random) }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
                 clear => { root.clear-lesions(); }

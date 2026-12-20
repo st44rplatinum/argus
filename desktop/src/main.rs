@@ -226,6 +226,21 @@ fn ring_text(ring: usize, mm: &[f64; 6]) -> String {
     format!("{} +{range} mm", RINGS[ring])
 }
 
+/// van Herk's margin from CTV to PTV, so that 90% of patients get at least 95%
+/// of the dose on the CTV. Takes the SDs of the set-up errors, all in mm.
+fn van_herk(systematic: f64, random: f64) -> f64 {
+    2.5 * systematic + 0.7 * random
+}
+
+/// The margin for what was typed, "–" until both are numbers.
+fn van_herk_text(systematic: &str, random: &str) -> String {
+    let mm = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok().filter(|sd| (0.0..=30.0).contains(sd));
+    match (mm(systematic), mm(random)) {
+        (Some(systematic), Some(random)) => format!("{:.1}", van_herk(systematic, random)),
+        _ => "–".into(),
+    }
+}
+
 fn margins_label(m: &Margins) -> String {
     format!("Show margins: {}, {}", ring_text(0, &m[0]), ring_text(1, &m[1]))
 }
@@ -1482,6 +1497,8 @@ fn main() -> anyhow::Result<()> {
         ui.set_status(status.into());
     });
 
+    ui.on_van_herk(|systematic, random| van_herk_text(&systematic, &random).into());
+
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_margins_label(margins_label(&view.borrow().margins_mm).into());
     ui.set_ctv_each(view.borrow().margin_cells[0].clone().into());
@@ -1593,6 +1610,18 @@ mod tests {
         assert_eq!(ring_text(0, &[10.0; 6]), "CTV +10 mm");
         assert_eq!(ring_text(1, &[10.0, 10.0, 10.0, 6.0, 10.0, 10.0]), "PTV +6–10 mm");
         assert_eq!(ring_text(1, &[0.0; 6]), "PTV +0 mm");
+    }
+
+    #[test]
+    fn van_herk_margins() {
+        for (systematic, random, mm) in [(1.0, 1.0, 3.2), (2.0, 3.0, 7.1), (1.5, 2.0, 5.15), (1.2, 1.7, 4.19), (1.8, 2.2, 6.04)] {
+            assert!((van_herk(systematic, random) - mm).abs() < 1e-9);
+        }
+        assert_eq!(van_herk_text("1.8", "2.2"), "6.0");
+        assert_eq!(van_herk_text(" 1,8", "2,2"), "6.0");
+        for (systematic, random) in [("", ""), ("1.5", ""), ("-1", "2"), ("1.5", "x"), ("nan", "1"), ("31", "1")] {
+            assert_eq!(van_herk_text(systematic, random), "–");
+        }
     }
 
     #[test]
