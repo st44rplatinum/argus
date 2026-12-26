@@ -71,7 +71,9 @@ impl Spread {
     }
 }
 
-/// how far off a line drawn by hand is taken to be, about a pixel or two
+/// how far off a line drawn by hand is taken to be: a share of its length,
+/// and at least a pixel or two
+const HAND_SHARE: f64 = 0.08;
 const HAND_MM: f64 = 1.0;
 
 impl Measurement {
@@ -82,7 +84,7 @@ impl Measurement {
     /// how far off the long axis can be. None in results saved before spreads
     fn plus_minus(&self) -> Option<f64> {
         if self.by_hand {
-            return Some(HAND_MM);
+            return Some((HAND_SHARE * self.long_axis_mm).max(HAND_MM));
         }
         self.spread.as_ref().map(|s| s.plus_minus(self.long_axis_mm))
     }
@@ -440,7 +442,13 @@ mod tests {
     fn a_small_change_in_a_drawing_is_noise() {
         let drawn = |mm: f64| Measurement { by_hand: true, ..seen("1", mm) };
         assert!(within(&drawn(20.0), &drawn(20.3)));
-        assert!(!within(&drawn(20.0), &drawn(23.0)));
+        assert!(!within(&drawn(20.0), &drawn(24.0)));
+        // the bigger it is, the harder to draw exactly
+        assert!(within(&drawn(50.0), &drawn(58.0)));
+        assert!(!within(&drawn(50.0), &drawn(59.0)));
+        // 8% of a small one would be less than a pixel
+        assert!(within(&drawn(8.0), &drawn(9.9)));
+        assert!(!within(&drawn(8.0), &drawn(10.1)));
         // against one argus measured
         let measured = Measurement { spread: spread(20.0, 20.8), ..seen("2", 20.4) };
         assert!(within(&drawn(19.5), &measured));
