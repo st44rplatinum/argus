@@ -99,6 +99,10 @@ export component AppWindow inherits Window {
     in property <bool> can-copy;
     in property <bool> can-edit: true;
     in property <bool> measuring;
+    // drawing around a lesion, and the line so far in each viewport
+    in property <bool> outlining;
+    in property <string> outline-line;
+    in property <string> prior-outline-line;
     in property <[RulerLine]> rulers;
     // which window preset is on, -1 for none
     in property <int> preset: -1;
@@ -155,6 +159,12 @@ export component AppWindow inherits Window {
     callback copy-summary();
     callback delete-lesion(int);
     callback rename-lesion(int, string);
+    callback draw-outline(int);
+    callback remove-drawing(int, int);
+    // which viewport, and image pixels
+    callback outline-started(int, float, float);
+    callback outline-moved(float, float);
+    callback outline-done();
     callback toggle-measuring();
     callback measured(float, float, float, float);
     callback delete-ruler();
@@ -278,6 +288,11 @@ export component AppWindow inherits Window {
                         rulers: root.rulers;
                         measuring: root.measuring;
                         measured(x1, y1, x2, y2) => { root.measured(x1, y1, x2, y2); }
+                        outlining: root.outlining;
+                        outline-line: root.outline-line;
+                        outline-started(x, y) => { root.outline-started(0, x, y); }
+                        outline-moved(x, y) => { root.outline-moved(x, y); }
+                        outline-done => { root.outline-done(); }
                         title: root.patient-open ? "Current" : "";
                         slice: root.slice;
                         image-width: root.image-width;
@@ -312,6 +327,11 @@ export component AppWindow inherits Window {
                         date: root.prior-date;
                         slice-text: root.prior-slice-text;
                         window-text: root.prior-slice-text != "" ? root.window-text : "";
+                        outlining: root.outlining;
+                        outline-line: root.prior-outline-line;
+                        outline-started(x, y) => { root.outline-started(1, x, y); }
+                        outline-moved(x, y) => { root.outline-moved(x, y); }
+                        outline-done => { root.outline-done(); }
                         note: root.prior-note;
                         message: root.prior-message;
                         scroll(n) => { root.scroll(1, n); }
@@ -364,6 +384,8 @@ export component AppWindow inherits Window {
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
                 rename(c, name) => { root.rename-lesion(c, name); }
+                draw-outline(c) => { root.draw-outline(c); }
+                remove-drawing(c, r) => { root.remove-drawing(c, r); }
                 name-done => { keys.focus(); }
                 clear => { root.clear-lesions(); }
             }

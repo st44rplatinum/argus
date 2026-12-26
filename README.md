@@ -27,9 +27,10 @@ for the models.
   and which series is measured can be changed. A lesion is outlined and
   measured as soon as it is marked. Each size comes with how much it depends
   on where the edge is drawn (25.0 ± 1.1 mm), and a change smaller than that
-  is greyed out. CTV and PTV margins, set in mm, can be drawn around each
-  lesion. Zoom buttons, pan, a ruler, window presets and the HU value under
-  the mouse.
+  is greyed out. Where an outline is wrong, it can be drawn by hand on one
+  slice, and Argus's own can be put back. CTV and PTV margins, set in mm, can
+  be drawn around each lesion Argus outlined. Zoom buttons, pan, a ruler,
+  window presets and the HU value under the mouse.
 
 ![Desktop app, three lesions tracked through four scans](screenshots/desktop-tracked.png)
 

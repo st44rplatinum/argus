@@ -28,6 +28,8 @@ export struct LesionRow {
     seen: bool,
     // average of the lesion, "45 HU". empty when not measured
     hu: string,
+    // inside an outline drawn by hand
+    by-hand: bool,
 }
 
 export struct LesionCard {
@@ -38,6 +40,12 @@ export struct LesionCard {
     latest: string,
     change: string,
     within: bool,
+    // the next line drawn goes around this one
+    drawing: bool,
+    // about its drawing on the current scan, empty without one
+    hand-note: string,
+    // that drawing can be removed here, not on a row
+    can-undo: bool,
     rows: [LesionRow],
 }
 
@@ -64,6 +72,20 @@ component Small inherits Text {
     font-size: 12px;
     color: Theme.text-primary;
     vertical-alignment: center;
+}
+
+/// text that can be clicked
+component Link inherits Text {
+    in property <bool> active;
+    callback clicked();
+
+    color: root.active ? Theme.accent : touch.has-hover ? Theme.text-primary : Theme.text-secondary;
+    font-size: 11px;
+    vertical-alignment: center;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
 }
 
 component Check inherits Rectangle {
@@ -300,6 +322,9 @@ export component LesionPanel inherits Rectangle {
     callback toggle-margins();
     callback delete(int);
     callback rename(int, string);
+    callback draw-outline(int);
+    // which lesion and which of its rows, -1 without rows
+    callback remove-drawing(int, int);
     callback name-done();
     callback clear();
     callback margins-edited(int, int);
@@ -603,8 +628,28 @@ export component LesionPanel inherits Rectangle {
                     }
                 }
 
+                HorizontalLayout {
+                    height: 18px;
+                    padding-left: 16px;
+                    spacing: 12px;
+                    alignment: start;
+                    if root.can-edit: Link {
+                        text: card.drawing ? "Stop drawing" : "Draw outline";
+                        active: card.drawing;
+                        clicked => { root.draw-outline(c); }
+                    }
+                    if card.hand-note != "": Small {
+                        text: card.hand-note;
+                        font-size: 11px;
+                    }
+                    if card.can-undo && root.can-edit: Link {
+                        text: "Remove drawing";
+                        clicked => { root.remove-drawing(c, -1); }
+                    }
+                }
+
                 for row[r] in card.rows: Rectangle {
-                    height: row.hu == "" ? 22px : 36px;
+                    height: row.hu == "" && !row.by-hand ? 22px : 36px;
                     border-radius: 3px;
                     background: touch.has-hover ? Theme.surface-hover : transparent;
 
@@ -638,6 +683,12 @@ export component LesionPanel inherits Rectangle {
                         text: "Average " + row.hu;
                         color: Theme.text-secondary;
                         font-size: 11px;
+                    }
+                    if row.by-hand && root.can-edit: Link {
+                        x: parent.width - self.width - 4px;
+                        y: 19px;
+                        text: "Remove drawing";
+                        clicked => { root.remove-drawing(c, r); }
                     }
                 }
             }

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::dose::Dose;
 use crate::import::Imported;
-use crate::timeline::{Outline, Spread, Track};
+use crate::timeline::{Measurement, Outline, Spread, Track};
 use crate::volume::{Geometry, Volume};
 
 const SERVICE: &str = "http://127.0.0.1:8000";
@@ -104,16 +104,39 @@ pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: Margins) -> Result<Meas
         "point": point,
         "margins_mm": margins_mm,
     });
-    let response = ureq::post(&format!("{SERVICE}/measure"))
+    let mut measured = ask("/measure", request)?;
+    measured.margins_mm = margins_mm;
+    Ok(measured)
+}
+
+/// what is inside an outline drawn on one slice, its points (row, column)
+pub fn measure_drawn(scan: &Scan, slice: usize, points: &[[f64; 2]]) -> Result<Measurement> {
+    let request = json!({
+        "study_uid": scan.study_uid,
+        "series_uid": scan.series_uid,
+        "slice": slice,
+        "points": points,
+    });
+    let found = ask("/measure-hand", request)?;
+    Ok(Measurement {
+        date: scan.study_date.clone(),
+        seen: true,
+        by_hand: true,
+        long_axis_mm: found.long_axis_mm,
+        short_axis_mm: found.short_axis_mm,
+        mean_hu: found.mean_hu,
+        outline: found.outline,
+        ..Default::default()
+    })
+}
+
+fn ask(path: &str, request: Value) -> Result<Measured> {
+    let response = ureq::post(&format!("{SERVICE}{path}"))
         .timeout(Duration::from_secs(120))
         .set("Content-Type", "application/json")
         .send_string(&request.to_string());
     match response {
-        Ok(response) => {
-            let mut measured: Measured = serde_json::from_str(&response.into_string()?)?;
-            measured.margins_mm = margins_mm;
-            Ok(measured)
-        }
+        Ok(response) => Ok(serde_json::from_str(&response.into_string()?)?),
         // the service says why: air, too faint, outside the scan
         Err(ureq::Error::Status(_, response)) => {
             let body: Value = serde_json::from_str(&response.into_string()?).unwrap_or_default();

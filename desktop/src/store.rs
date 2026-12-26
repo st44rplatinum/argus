@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::hand::Drawn;
 use crate::service::Scan;
 use crate::timeline::Track;
 
@@ -48,6 +49,9 @@ pub struct Saved {
     pub lesions: Vec<Lesion>,
     #[serde(default)]
     pub rulers: Vec<Ruler>,
+    /// outlines drawn by hand, each saying which scan it is on
+    #[serde(default)]
+    pub drawn: Vec<Drawn>,
     /// the patient's scans when this was saved, the current one first. Points
     /// are on that one, the result holds for all of them.
     #[serde(default)]
@@ -58,7 +62,7 @@ pub struct Saved {
     #[serde(default)]
     pub lost: Vec<usize>,
     /// the same before Argus moved the lesions here, while nothing was changed
-    /// since. its rulers are with the others.
+    /// since. its rulers and drawings are with the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Box<Saved>>,
 }
@@ -113,7 +117,7 @@ impl Saved {
         match self.before.take() {
             Some(before) => {
                 let before = *before;
-                Saved { rulers: self.rulers, ..before }
+                Saved { rulers: self.rulers, drawn: self.drawn, ..before }
             }
             None => self,
         }
@@ -138,6 +142,7 @@ mod tests {
         let saved = Saved {
             lesions: vec![Lesion { id: 3, name: "ήπαρ, τμήμα 4".into(), point: [1.0, 2.0, 3.0] }],
             rulers: vec![Ruler { scan: "1.1".into(), slice: 4, a: [1.0, 2.0], b: [3.0, 4.0], mm: 5.5 }],
+            drawn: vec![],
             series: vec!["1.2".into()],
             track: None,
             lost: vec![],
@@ -171,6 +176,8 @@ mod tests {
         let saved: Saved = serde_json::from_str(
             r#"{"lesions": [{"id": 1, "point": [9, 9, 9]}], "series": ["arterial", "old"],
                 "rulers": [{"scan": "arterial", "slice": 4, "a": [1, 2], "b": [3, 4], "mm": 5.5}],
+                "drawn": [{"lesion": 1, "scan": "arterial", "slice": 4, "points": [[1, 2], [1, 9], [8, 5]],
+                           "measured": {"date": "2", "seen": true, "by_hand": true, "long_axis_mm": 6.5}}],
                 "before": {"lesions": [{"id": 1, "point": [1, 2, 3]}], "series": ["portal", "old"]}}"#,
         )
         .unwrap();
@@ -178,6 +185,7 @@ mod tests {
             let back = saved.clone().picked(Some(pick), &newest);
             assert_eq!((back.lesions[0].point, back.series[0].as_str()), ([1.0, 2.0, 3.0], "portal"));
             assert_eq!(back.rulers.len(), 1, "rulers are never lost");
+            assert_eq!(back.drawn[0].measured.long_axis_mm, 6.5, "nor are drawings");
         }
         // opened as it was, or with a newer visit: where they are now
         for (pick, newest) in [(None, &newest[..]), (Some("arterial"), &newest[..]), (Some("newer"), &newest[..0])] {
@@ -189,6 +197,7 @@ mod tests {
     fn lesions_saved_before_names_still_open() {
         let saved: Saved = serde_json::from_str(r#"{"lesions": [{"id": 2, "point": [1.0, 2.0, 3.0]}]}"#).unwrap();
         assert_eq!(label(&saved.lesions, 2), "Lesion 2");
+        assert!(saved.drawn.is_empty(), "nor were there drawings");
     }
 
     #[test]

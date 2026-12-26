@@ -344,6 +344,33 @@ def measure(request: MeasureRequest):
     return shift(measured, offset)
 
 
+class DrawnRequest(BaseModel):
+    study_uid: str
+    series_uid: str
+    slice: int
+    # row and column in the stored slice, whole numbers at pixel centres
+    points: list[list[float]]
+
+
+@app.post("/measure-hand")
+def measure_drawn(request: DrawnRequest):
+    """What is inside an outline drawn by hand, on its one slice."""
+    from . import hand
+
+    try:
+        volume = cached_load_series(request.study_uid, request.series_uid)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
+    if not 0 <= request.slice < volume.shape[0]:
+        raise HTTPException(422, "the scan has no such slice")
+    try:
+        found = hand.measure(request.points, volume.array[request.slice], volume.spacing[1:])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    found["outline"] = {"slice": request.slice, "edge": found.pop("edge"), "long_axis": found.pop("long_axis")}
+    return found
+
+
 # a change to the model or to any service code starts the cache afresh
 CACHE_VERSION = f"{MODEL_VERSION}+{code_version()}"
 

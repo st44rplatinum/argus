@@ -62,6 +62,9 @@ export component Viewport inherits Rectangle {
     in property <[RulerLine]> rulers;
     in property <bool> marking;
     in property <bool> measuring;
+    // drawing around a lesion, and the line so far, in image pixels
+    in property <bool> outlining;
+    in property <string> outline-line;
     in property <string> title;
     in property <string> date;
     in property <string> slice-text;
@@ -82,6 +85,9 @@ export component Viewport inherits Rectangle {
     // a click on the image, in image pixels
     callback mark(float, float);
     callback measured(float, float, float, float);
+    callback outline-started(float, float);
+    callback outline-moved(float, float);
+    callback outline-done();
     // the mouse over the image, in image pixels, and off it
     callback probe(float, float);
     callback probe-left();
@@ -96,6 +102,7 @@ export component Viewport inherits Rectangle {
     property <length> oy: root.height / 2 - root.centre-v * root.image-height * root.scale * 1px;
 
     property <bool> adjusting;
+    property <bool> tracing;
     property <bool> panning;
     property <bool> drawing;
     property <length> last-x;
@@ -209,8 +216,20 @@ export component Viewport inherits Rectangle {
         commands: "M " + root.screen-x(root.ax) + " " + root.screen-y(root.ay) + " L " + root.screen-x(root.bx) + " " + root.screen-y(root.by);
     }
 
+    if root.outline-line != "": Path {
+        x: root.ox;
+        y: root.oy;
+        width: root.image-width * root.scale * 1px;
+        height: root.image-height * root.scale * 1px;
+        viewbox-width: root.image-width;
+        viewbox-height: root.image-height;
+        stroke: Theme.warning;
+        stroke-width: 1.5px;
+        commands: root.outline-line;
+    }
+
     touch := TouchArea {
-        mouse-cursor: root.marking || root.measuring ? MouseCursor.crosshair : root.panning ? MouseCursor.grabbing : MouseCursor.default;
+        mouse-cursor: root.marking || root.measuring || root.outlining ? MouseCursor.crosshair : root.panning ? MouseCursor.grabbing : MouseCursor.default;
         scroll-event(e) => {
             if e.delta-y != 0 {
                 if e.modifiers.control {
@@ -222,7 +241,7 @@ export component Viewport inherits Rectangle {
             accept
         }
         double-clicked => {
-            if !root.marking && !root.measuring {
+            if !root.marking && !root.measuring && !root.outlining {
                 root.fit-view();
             }
         }
@@ -239,6 +258,9 @@ export component Viewport inherits Rectangle {
                     root.ay = root.image-y(self.mouse-y);
                     root.bx = root.ax;
                     root.by = root.ay;
+                } else if e.button == PointerEventButton.left && root.outlining {
+                    root.tracing = true;
+                    root.outline-started(root.image-x(self.mouse-x), root.image-y(self.mouse-y));
                 } else if e.button == PointerEventButton.left || e.button == PointerEventButton.middle {
                     root.panning = true;
                 } else if e.button == PointerEventButton.right {
@@ -249,6 +271,10 @@ export component Viewport inherits Rectangle {
                 if root.drawing && abs(root.bx - root.ax) * root.scale + abs(root.by - root.ay) * root.scale > 4 {
                     root.measured(root.ax, root.ay, root.bx, root.by);
                 }
+                if root.tracing {
+                    root.outline-done();
+                }
+                root.tracing = false;
                 root.drawing = false;
                 root.panning = false;
                 root.adjusting = false;
@@ -256,6 +282,8 @@ export component Viewport inherits Rectangle {
                 if root.drawing {
                     root.bx = root.image-x(self.mouse-x);
                     root.by = root.image-y(self.mouse-y);
+                } else if root.tracing {
+                    root.outline-moved(root.image-x(self.mouse-x), root.image-y(self.mouse-y));
                 } else if root.panning && root.image-width > 0 {
                     root.centre-u -= (self.mouse-x - root.last-x) / 1px / root.scale / root.image-width;
                     root.centre-v -= (self.mouse-y - root.last-y) / 1px / root.scale / root.image-height;

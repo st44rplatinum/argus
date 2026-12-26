@@ -2,6 +2,7 @@
 
 mod dose;
 mod folder;
+mod hand;
 mod import;
 mod launch;
 mod protocol;
@@ -23,6 +24,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 use dose::Dose;
+use hand::Drawn;
 use service::{Margins, Measured, Place, Scan};
 use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Spread, Track, change, summary, within};
@@ -116,6 +118,12 @@ struct View {
     lesions: Vec<Lesion>,
     rulers: Vec<Ruler>,
     measuring: bool,
+    /// outlines drawn by hand, on any of the patient's scans
+    drawn: Vec<Drawn>,
+    /// the lesion to draw around next
+    outlining: Option<usize>,
+    /// the line being drawn, while the button is down
+    trace: Option<Trace>,
     track: Option<Track>,
     /// what a running track job is doing
     tracking: Option<String>,
@@ -151,6 +159,15 @@ struct Unplaced {
     scan: Option<Scan>,
 }
 
+/// a line being drawn around a lesion, on one slice of one scan
+struct Trace {
+    /// in the second viewport, on an earlier scan
+    prior: bool,
+    series_uid: String,
+    slice: usize,
+    points: Vec<[f64; 2]>,
+}
+
 /// What a loading thread sends back. Each carries what it was for, so an
 /// answer that arrives after the doctor moved on is dropped.
 enum Loaded {
@@ -165,6 +182,8 @@ enum Loaded {
     Native(String, anyhow::Result<Volume>),
     /// scan, lesion number, its point, and what was measured there
     Measured(String, usize, [f64; 3], anyhow::Result<Measured>),
+    /// the same for an outline drawn by hand
+    Outlined(String, usize, [f64; 3], anyhow::Result<Drawn>),
     ImportStage(String),
     /// None when no folder was picked
     Imported(anyhow::Result<Option<import::Imported>>),
@@ -310,7 +329,8 @@ fn hu_at(volume: &Volume, slice: usize, x: f32, y: f32) -> Option<i16> {
 
 /// Which colour is which margin, while they are shown.
 fn legend(view: &View) -> ModelRc<LegendItem> {
-    let shown = view.margins && view.measured.values().any(|m| m.as_ref().is_ok_and(|m| !m.contours.is_empty()));
+    let ringed = |id: usize, m: &Measured| view.by_hand(id).is_none() && !m.contours.is_empty();
+    let shown = view.margins && view.measured.iter().any(|(id, m)| m.as_ref().is_ok_and(|m| ringed(*id, m)));
     let items = if shown {
         // a ring with no margin is the one inside it, and isn't drawn
         (0..2)
@@ -392,10 +412,11 @@ fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize, outlines
         .filter_map(|(i, point)| {
             let [z, row, column] = volume.geometry.to_voxel(*point);
             let away = (z - slice as f64).abs();
-            if away > 6.0 {
+            let drawn = outlines.iter().find(|(o, outline)| o == i && outline.slice == slice && !outline.edge.is_empty());
+            // an outline drawn far from where the lesion was marked still gets its number
+            if away > 6.0 && drawn.is_none() {
                 return None;
             }
-            let drawn = outlines.iter().find(|(o, outline)| o == i && outline.slice == slice && !outline.edge.is_empty());
             let (x, y) = match drawn {
                 Some((_, outline)) => corner(volume, outline),
                 None => {
@@ -408,7 +429,7 @@ fn markers(volume: &Volume, points: &[(usize, [f64; 3])], slice: usize, outlines
                 y,
                 label: i.to_string().into(),
                 colour: ui_colour(colour(*i)),
-                near: away <= 1.0,
+                near: away <= 1.0 || drawn.is_some(),
                 ring: drawn.is_none(),
             })
         })
@@ -425,11 +446,22 @@ fn corner(volume: &Volume, outline: &Outline) -> (f32, f32) {
 
 /// The lesion already marked where a click at `point`, stored `[slice, row,
 /// column]`, lands: inside its outline on that slice, or on its own spot.
-fn marked_at(lesions: &[Lesion], measured: &HashMap<usize, Result<Measured, String>>, point: [f64; 3], at: [usize; 3]) -> Option<usize> {
+fn marked_at(
+    lesions: &[Lesion],
+    measured: &HashMap<usize, Result<Measured, String>>,
+    drawn: &[Drawn],
+    scan: &str,
+    point: [f64; 3],
+    at: [usize; 3],
+) -> Option<usize> {
     let [slice, row, column] = at;
     let found = lesions.iter().find(|l| {
         // a second click before the first is measured
         let near = (0..3).map(|k| (l.point[k] - point[k]).powi(2)).sum::<f64>().sqrt() < 3.0;
+        // where argus took in too much, the lesion beside it can still be marked
+        if let Some(d) = hand::find(drawn, l.id, scan) {
+            return near || d.measured.outline.as_ref().is_some_and(|o| o.slice == slice && inside(&o.edge, row, column));
+        }
         let Some(Ok(m)) = measured.get(&l.id) else { return near };
         let gtv = m.contours.iter().filter(|c| c.ring == "GTV").map(|c| (c.slice, &c.edge));
         let mut edges = gtv.chain(m.outline.iter().map(|o| (o.slice, &o.edge)));
@@ -473,8 +505,10 @@ fn show(ui: &AppWindow, view: &View) {
         let quick = view.measured.get(&lesion.id).and_then(|m| m.as_ref().ok());
         // Track's, once it has run; the same measurement as on marking
         let tracked = view.track.as_ref().and_then(|t| t.lesions.iter().find(|l| l.id == lesion.id)?.at(current_date)?.outline.clone());
-        let outline = tracked.or_else(|| quick?.outline.clone());
-        if let (true, Some(quick)) = (view.margins, quick) {
+        let drawing = view.by_hand(lesion.id);
+        let outline = drawing.and_then(|d| d.measured.outline.clone()).or(tracked).or_else(|| quick?.outline.clone());
+        // margins grow the whole lesion, and a drawing is only one slice of it
+        if let (true, Some(quick), None) = (view.margins, quick, drawing) {
             let here = |ring: &str| quick.contours.iter().find(|c| c.slice == view.slice && c.ring == ring);
             // widest first, so the lesion's own outline ends on top
             for i in [1, 0] {
@@ -623,19 +657,27 @@ fn panel(ui: &AppWindow, view: &View) {
                 title: format!("Lesion {}", l.id).into(),
                 name: l.name.as_str().into(),
                 colour: ui_colour(colour(l.id)),
-                latest: match view.measured.get(&l.id) {
-                    Some(Ok(m)) => format!("{} × {:.1} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref()), m.short_axis_mm),
+                latest: match (view.by_hand(l.id), view.measured.get(&l.id)) {
+                    (Some(d), _) => format!("{:.1} × {:.1} mm", d.measured.long_axis_mm, d.measured.short_axis_mm),
+                    (_, Some(Ok(m))) => format!("{} × {:.1} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref()), m.short_axis_mm),
                     _ if view.lost.contains(&l.id) => "not found".into(),
-                    Some(Err(_)) => "not measured".into(),
-                    None => "measuring…".into(),
+                    (_, Some(Err(_))) => "not measured".into(),
+                    (_, None) => "measuring…".into(),
                 }
                 .into(),
                 // nothing to compare with yet, so its average HU goes there
-                change: match view.measured.get(&l.id) {
-                    Some(Ok(m)) => m.mean_hu.map(timeline::hu_text).unwrap_or_default().into(),
-                    _ => "".into(),
-                },
+                change: match (view.by_hand(l.id), view.measured.get(&l.id)) {
+                    (Some(d), _) => d.measured.mean_hu,
+                    (_, Some(Ok(m))) => m.mean_hu,
+                    _ => None,
+                }
+                .map(timeline::hu_text)
+                .unwrap_or_default()
+                .into(),
                 within: false,
+                drawing: view.outlining == Some(l.id),
+                hand_note: view.hand_note(l.id).into(),
+                can_undo: view.by_hand(l.id).is_some(),
                 rows: model(vec![]),
             })
             .collect();
@@ -709,10 +751,12 @@ fn panel(ui: &AppWindow, view: &View) {
                     Some(f) if m.seen => LesionRow {
                         date: pretty_date(&m.date).into(),
                         size: format!("{:.1}{} × {:.1} mm", m.long_axis_mm, if m.unclear() { "?" } else { "" }, m.short_axis_mm).into(),
-                        volume: format!("{:.2} ml", m.volume_mm3 / 1000.0).into(),
+                        // one slice has no volume
+                        volume: if m.by_hand { "by hand".into() } else { format!("{:.2} ml", m.volume_mm3 / 1000.0).into() },
                         change: if m.date == f.date { "".into() } else { change_text(f, m).into() },
                         within: m.date != f.date && within(f, m),
                         seen: true,
+                        by_hand: m.by_hand,
                         hu: m.mean_hu.map(timeline::hu_text).unwrap_or_default().into(),
                     },
                     _ => LesionRow {
@@ -722,6 +766,7 @@ fn panel(ui: &AppWindow, view: &View) {
                         change: "".into(),
                         within: false,
                         seen: false,
+                        by_hand: false,
                         hu: "".into(),
                     },
                 })
@@ -739,6 +784,10 @@ fn panel(ui: &AppWindow, view: &View) {
                     _ => "".into(),
                 },
                 within: matches!((first, last), (Some(f), Some(l)) if f.date != l.date && within(f, l)),
+                drawing: view.outlining == Some(lesion.id),
+                hand_note: view.hand_note(lesion.id).into(),
+                // on its row instead
+                can_undo: false,
                 rows: model(rows),
             }
         })
@@ -888,9 +937,42 @@ fn close_compare(ui: &AppWindow, view: &mut View) {
     ui.set_comparing(false);
 }
 
+/// put the pen down: after a drawing, or when something else is picked
+fn stop_drawing(ui: &AppWindow, view: &mut View) {
+    view.outlining = None;
+    view.trace = None;
+    ui.set_outlining(false);
+    ui.set_outline_line("".into());
+    ui.set_prior_outline_line("".into());
+}
+
+/// carry the line being drawn on to where the mouse is, in image pixels
+fn draw_to(ui: &AppWindow, view: &mut View, x: f32, y: f32) {
+    let Some(mut trace) = view.trace.take() else { return };
+    if let Some(volume) = view.volume_of(&trace.series_uid) {
+        hand::add(&mut trace.points, hand::stored(&volume.geometry, x, y));
+        let line = hand::line(&volume.geometry, &trace.points);
+        if trace.prior { ui.set_prior_outline_line(line.into()) } else { ui.set_outline_line(line.into()) }
+    }
+    view.trace = Some(trace);
+}
+
+/// a drawing was added or taken away
+fn drawings_changed(ui: &AppWindow, view: &mut View) {
+    let View { track, drawn, patient, .. } = &mut *view;
+    if let Some(track) = track {
+        hand::apply(track, drawn, patient);
+    }
+    persist(ui, view);
+    show(ui, view);
+    panel(ui, view);
+}
+
 /// Forget the lesions and anything measured from them.
 fn reset_lesions(ui: &AppWindow, view: &mut View) {
     view.lesions.clear();
+    view.drawn.clear();
+    stop_drawing(ui, view);
     view.measuring = false;
     ui.set_measuring(false);
     view.track = None;
@@ -914,11 +996,12 @@ fn persist(ui: &AppWindow, view: &View) {
     let saved = if view.unplaced.is_some() && view.lesions.is_empty() {
         // not placed on this scan yet, so they stay as they were
         let Some(before) = &view.before else { return };
-        store::Saved { rulers: view.rulers.clone(), ..(**before).clone() }
+        store::Saved { rulers: view.rulers.clone(), drawn: view.drawn.clone(), ..(**before).clone() }
     } else {
         store::Saved {
             lesions: view.lesions.clone(),
             rulers: view.rulers.clone(),
+            drawn: view.drawn.clone(),
             series: view.patient.iter().map(|s| s.series_uid.clone()).collect(),
             track: view.track.clone(),
             lost: view.lost.clone(),
@@ -947,6 +1030,7 @@ fn restore(view: &mut View, saved: Option<store::Saved>) -> Option<String> {
     let series: Vec<String> = view.patient.iter().map(|s| s.series_uid.clone()).collect();
     // of every scan, each shown only on its own
     view.rulers = std::mem::take(&mut saved.rulers);
+    view.drawn = std::mem::take(&mut saved.drawn);
     if saved.series.first() != series.first() {
         if saved.lesions.is_empty() {
             return None;
@@ -1113,6 +1197,9 @@ fn main() -> anyhow::Result<()> {
         lesions: vec![],
         rulers: vec![],
         measuring: false,
+        drawn: vec![],
+        outlining: None,
+        trace: None,
         track: None,
         tracking: None,
         generation: 0,
@@ -1158,6 +1245,10 @@ fn main() -> anyhow::Result<()> {
     let state = view.clone();
     ui.on_scroll(move |which, n| {
         let mut view = state.borrow_mut();
+        // a drawing is on one slice
+        if view.trace.is_some() {
+            return;
+        }
         // scrolling down goes towards the feet
         let step = |slice: usize, slices: usize| slice.saturating_add_signed(-n as isize).min(slices - 1);
         if which == 1 && view.check.is_some() {
@@ -1194,6 +1285,8 @@ fn main() -> anyhow::Result<()> {
         view.measuring &= !view.marking;
         ui.set_marking(view.marking);
         ui.set_measuring(view.measuring);
+        stop_drawing(&ui, &mut view);
+        panel(&ui, &view);
     });
 
     let weak = ui.as_weak();
@@ -1210,7 +1303,8 @@ fn main() -> anyhow::Result<()> {
         }
         let (row, column) = current.geometry.flip(row, column);
         let point = current.geometry.to_patient([view.slice as f64, row, column]);
-        let marked = marked_at(&view.lesions, &view.measured, point, [view.slice, row as usize, column as usize]);
+        let at = [view.slice, row as usize, column as usize];
+        let marked = marked_at(&view.lesions, &view.measured, &view.drawn, &view.patient[0].series_uid, point, at);
         let lost = lost_near(&view.lesions, &view.lost, point);
         if let (Some(id), true) = (lost, marked.is_none_or(|id| view.lost.contains(&id))) {
             // it keeps its number
@@ -1231,6 +1325,9 @@ fn main() -> anyhow::Result<()> {
             ui.set_status(format!("That is lesion {id}, already marked. To mark it again, delete it first.").into());
             return;
         }
+        // drawings of lesions that were given up, or the new one could get their number
+        let View { drawn, lesions, .. } = &mut *view;
+        drawn.retain(|d| lesions.iter().any(|l| l.id == d.lesion));
         let id = view.lesions.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         let lesion = Lesion { id, name: String::new(), point };
         view.lesions.push(lesion.clone());
@@ -1276,6 +1373,8 @@ fn main() -> anyhow::Result<()> {
         }
         let gone = view.lesions.remove(c);
         view.measured.remove(&gone.id);
+        view.drawn.retain(|d| d.lesion != gone.id);
+        stop_drawing(&ui, &mut view);
         view.lost.retain(|id| *id != gone.id);
         view.before = None;
         let mut emptied = false;
@@ -1328,6 +1427,102 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         ui.set_measuring(view.measuring);
         ui.set_marking(view.marking);
+        stop_drawing(&ui, &mut view);
+        panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_draw_outline(move |c| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(id) = view.lesions.get(c as usize).map(|l| l.id) else { return };
+        let was_on = view.outlining == Some(id);
+        stop_drawing(&ui, &mut view);
+        if view.lost.contains(&id) {
+            ui.set_status(lost_text(&[id]).into());
+        } else if was_on || view.tracking.is_some() {
+            ui.set_status("".into());
+        } else {
+            view.outlining = Some(id);
+            view.marking = false;
+            view.measuring = false;
+            ui.set_outlining(true);
+            ui.set_marking(false);
+            ui.set_measuring(false);
+            ui.set_status(
+                format!("Hold the left button and draw around lesion {id}, on the slice where it is widest. For an earlier scan, click its row first.")
+                    .into(),
+            );
+        }
+        panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_outline_started(move |which, x, y| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(id) = view.outlining else { return };
+        let prior = which != 0;
+        let at = if prior {
+            // the aligned copy isn't the scan itself, so only one opened from its row
+            let check = view.check.as_ref().filter(|k| view.lesions.get(k.lesion).is_some_and(|l| l.id == id));
+            check.and_then(|k| Some((k.series_uid.clone(), k.slice?)))
+        } else {
+            view.patient.first().map(|s| (s.series_uid.clone(), view.slice))
+        };
+        let Some((series_uid, slice)) = at else {
+            ui.set_status(format!("To draw on an earlier scan, click its row under lesion {id} first. The rows come with Track.").into());
+            return;
+        };
+        view.trace = Some(Trace { prior, series_uid, slice, points: vec![] });
+        draw_to(&ui, &mut view, x, y);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_outline_moved(move |x, y| draw_to(&weak.unwrap(), &mut state.borrow_mut(), x, y));
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    let sender = send.clone();
+    ui.on_outline_done(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let (Some(trace), Some(id)) = (view.trace.take(), view.outlining) else { return };
+        ui.set_outline_line("".into());
+        ui.set_prior_outline_line("".into());
+        if hand::area(&trace.points) < 4.0 {
+            ui.set_status(format!("That was a click. Hold the left button and draw all the way around lesion {id}.").into());
+            return;
+        }
+        let Some(point) = view.lesions.iter().find(|l| l.id == id).map(|l| l.point) else { return };
+        let Some(scan) = view.patient.iter().find(|s| s.series_uid == trace.series_uid).cloned() else { return };
+        stop_drawing(&ui, &mut view);
+        ui.set_status(format!("Measuring lesion {id} inside your outline…").into());
+        panel(&ui, &view);
+        spawn(&sender, &ui.as_weak(), move |deliver| {
+            let Trace { slice, points, .. } = trace;
+            let measured = service::measure_drawn(&scan, slice, &points);
+            let drawn = measured.map(|measured| Drawn { lesion: id, scan: scan.series_uid.clone(), slice, points, measured });
+            deliver(Loaded::Outlined(scan.series_uid, id, point, drawn));
+        });
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_remove_drawing(move |c, r| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(id) = view.lesions.get(c as usize).map(|l| l.id) else { return };
+        // a card without rows only shows the current scan
+        let row = view.track.as_ref().and_then(|t| t.lesions.get(c as usize)?.measurements.get(r as usize));
+        let date = row.map_or(&view.patient[0].study_date, |m| &m.date).clone();
+        let Some(uid) = view.patient.iter().find(|s| s.study_date == date).map(|s| s.series_uid.clone()) else { return };
+        view.drawn.retain(|d| d.lesion != id || d.scan != uid);
+        ui.set_status(format!("Drawing removed. Lesion {id} on {} is what Argus measured again.", pretty_date(&date)).into());
+        drawings_changed(&ui, &mut view);
     });
 
     let weak = ui.as_weak();
@@ -1376,6 +1571,8 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         ui.set_margins(view.margins);
         show(&ui, &view);
+        // which lesions have none is on their cards
+        panel(&ui, &view);
     });
 
     let weak = ui.as_weak();
@@ -1472,6 +1669,8 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         ui.set_marking(false);
         ui.set_measuring(false);
+        stop_drawing(&ui, &mut view);
+        panel(&ui, &view);
     });
 
     let weak = ui.as_weak();
@@ -1492,6 +1691,7 @@ fn main() -> anyhow::Result<()> {
         view.tracking = Some("starting".into());
         view.marking = false;
         ui.set_marking(false);
+        stop_drawing(&ui, &mut view);
         let generation = view.generation;
         let (current, priors, points) = (view.patient[0].clone(), view.patient[1..].to_vec(), view.lesions.iter().map(|l| l.point).collect::<Vec<_>>());
         ui.set_status("Tracking. Each earlier scan not yet aligned takes 1-2 minutes.".into());
@@ -1518,6 +1718,7 @@ fn main() -> anyhow::Result<()> {
         let label = view.track.as_ref().map(|t| store::label(&view.lesions, t.lesions[c].id)).unwrap_or_default();
         let what = match (&m.outline, m.seen) {
             (_, false) => format!("not seen. {}", m.reason),
+            (Some(_), true) if m.by_hand => "the outline is what you drew, the white line its long axis.".into(),
             (Some(_), true) => "the outline is what was measured, the white line its long axis.".into(),
             (None, true) => "measured around the ring.".into(),
         };
@@ -1775,6 +1976,7 @@ fn main() -> anyhow::Result<()> {
                             for (tracked, lesion) in track.lesions.iter_mut().zip(&view.lesions) {
                                 tracked.id = lesion.id;
                             }
+                            hand::apply(&mut track, &view.drawn, &view.patient);
                             let seen_now = track.lesions.iter().filter(|l| l.at(&view.patient[0].study_date).is_some()).count();
                             let unclear = track.lesions.iter().any(|l| l.measurements.iter().any(Measurement::unclear));
                             ui.set_status(
@@ -1869,6 +2071,30 @@ fn main() -> anyhow::Result<()> {
                     show(&ui, &view);
                     panel(&ui, &view);
                 }
+                Loaded::Outlined(uid, id, point, result) => {
+                    // another patient by now, or the lesion was deleted
+                    if !view.patient.iter().any(|s| s.series_uid == uid) || !view.lesions.iter().any(|l| l.id == id && l.point == point) {
+                        continue;
+                    }
+                    match result {
+                        Ok(drawn) => {
+                            let m = &drawn.measured;
+                            let hu = m.mean_hu.map(|hu| format!(", average {}", timeline::hu_text(hu))).unwrap_or_default();
+                            ui.set_status(
+                                format!(
+                                    "Lesion {id} inside your outline on {}: {:.1} × {:.1} mm{hu}. It is one slice, so there is no volume.",
+                                    pretty_date(&m.date),
+                                    m.long_axis_mm,
+                                    m.short_axis_mm,
+                                )
+                                .into(),
+                            );
+                            hand::keep(&mut view.drawn, drawn);
+                            drawings_changed(&ui, &mut view);
+                        }
+                        Err(e) => ui.set_status(format!("Lesion {id} could not be measured inside your outline: {e:#}").into()),
+                    }
+                }
                 Loaded::Native(uid, result) => {
                     match result {
                         Ok(volume) => {
@@ -1954,6 +2180,26 @@ impl View {
     fn placing(&self) -> Option<(&[Lesion], &Scan)> {
         let unplaced = self.unplaced.as_ref()?;
         Some((unplaced.lesions.as_slice(), unplaced.scan.as_ref()?))
+    }
+
+    /// a lesion's drawing on the current scan
+    fn by_hand(&self, lesion: usize) -> Option<&Drawn> {
+        hand::find(&self.drawn, lesion, &self.patient.first()?.series_uid)
+    }
+
+    /// what its card says about that drawing
+    fn hand_note(&self, lesion: usize) -> &'static str {
+        match (self.by_hand(lesion), self.margins) {
+            (None, _) => "",
+            (_, true) => "By hand, no margins",
+            _ => "By hand",
+        }
+    }
+
+    /// a scan that can be drawn on: the current one, or an earlier one opened from its row
+    fn volume_of(&self, series_uid: &str) -> Option<&Volume> {
+        let current = self.patient.first().is_some_and(|s| s.series_uid == series_uid);
+        if current { self.current.as_ref() } else { self.natives.get(series_uid) }
     }
 
     fn invalidate_dose(&mut self) {
@@ -2069,6 +2315,10 @@ mod tests {
         assert!(ring.ring && !outlined.ring);
         // flipped, the outline's top right is row 0, column 1
         assert_eq!((outlined.x, outlined.y), (1.0, 0.0));
+        // marked 20 slices away: only an outline keeps its number here
+        let far = [(0, [-1.0, -1.0, 20.0])];
+        assert!(markers(&v, &far, 0, &[]).row_data(0).is_none());
+        assert!(markers(&v, &far, 0, &[(0, &outline)]).row_data(0).is_some_and(|m| m.near));
     }
 
     #[test]
@@ -2081,16 +2331,25 @@ mod tests {
         let lesions = [Lesion { id: 1, name: String::new(), point: [0.0; 3] }];
         let measured = HashMap::from([(1, Ok(m))]);
         let far = [50.0; 3];
-        assert_eq!(marked_at(&lesions, &measured, far, [2, 5, 5]), Some(1));
-        assert_eq!(marked_at(&lesions, &measured, far, [2, 4, 4]), Some(1));
+        let marked = |measured, point, at| marked_at(&lesions, measured, &[], "now", point, at);
+        assert_eq!(marked(&measured, far, [2, 5, 5]), Some(1));
+        assert_eq!(marked(&measured, far, [2, 4, 4]), Some(1));
         // another slice, just outside, and inside only the margin
-        assert_eq!(marked_at(&lesions, &measured, far, [3, 5, 5]), None);
-        assert_eq!(marked_at(&lesions, &measured, far, [2, 5, 8]), None);
-        assert_eq!(marked_at(&lesions, &measured, far, [2, 1, 1]), None);
+        assert_eq!(marked(&measured, far, [3, 5, 5]), None);
+        assert_eq!(marked(&measured, far, [2, 5, 8]), None);
+        assert_eq!(marked(&measured, far, [2, 1, 1]), None);
         // still measuring: only its own spot
         let pending = HashMap::new();
-        assert_eq!(marked_at(&lesions, &pending, [1.0, 1.0, 0.0], [2, 5, 5]), Some(1));
-        assert_eq!(marked_at(&lesions, &pending, far, [2, 5, 5]), None);
+        assert_eq!(marked(&pending, [1.0, 1.0, 0.0], [2, 5, 5]), Some(1));
+        assert_eq!(marked(&pending, far, [2, 5, 5]), None);
+
+        // drawn smaller by hand: what argus outlined doesn't count any more, on that scan
+        let outline = Outline { slice: 2, edge: vec![[3, 3], [3, 4], [4, 3], [4, 4]], long_axis: vec![] };
+        let measurement = Measurement { outline: Some(outline), ..Default::default() };
+        let drawn = [Drawn { lesion: 1, scan: "now".into(), slice: 2, points: vec![], measured: measurement }];
+        assert_eq!(marked_at(&lesions, &measured, &drawn, "now", far, [2, 4, 4]), Some(1));
+        assert_eq!(marked_at(&lesions, &measured, &drawn, "now", far, [2, 6, 6]), None);
+        assert_eq!(marked_at(&lesions, &measured, &drawn, "earlier", far, [2, 6, 6]), Some(1));
     }
 
     #[test]

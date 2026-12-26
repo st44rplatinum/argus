@@ -32,6 +32,12 @@ pub struct Measurement {
     pub point: Option<[f64; 3]>,
     pub outline: Option<Outline>,
     pub spread: Option<Spread>,
+    /// inside an outline the doctor drew, so one slice and no volume
+    #[serde(default)]
+    pub by_hand: bool,
+    /// what argus measured itself, while a drawing is in its place
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<Box<Measurement>>,
 }
 
 /// What grew, in that scan's own voxels.
@@ -132,7 +138,11 @@ pub fn sums(track: &Track) -> Sums {
 }
 
 fn size(m: &Measurement) -> String {
-    let note = if m.unclear() { " (edge not clear, check the outline)" } else { "" };
+    let note = match (m.by_hand, m.unclear()) {
+        (true, _) => " (drawn by hand)",
+        (_, true) => " (edge not clear, check the outline)",
+        _ => "",
+    };
     format!("{:.1} × {:.1} mm{note}", m.long_axis_mm, m.short_axis_mm)
 }
 
@@ -390,5 +400,16 @@ mod tests {
         // saved before this was known
         let old: Spread = serde_json::from_str(r#"{"low_mm":1,"high_mm":2,"tries":9,"measured":9}"#).unwrap();
         assert!(!old.unclear);
+    }
+
+    #[test]
+    fn a_size_drawn_by_hand_is_said_in_the_report() {
+        let mut t = track();
+        t.lesions[0].measurements[2].by_hand = true;
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("Lesion 1: 20.0 × 0.0 mm (drawn by hand), was 10.0 × 0.0 mm on 1 (+100%)."));
+        // saved before there were drawings
+        let old: Measurement = serde_json::from_str(r#"{"date": "1", "seen": true}"#).unwrap();
+        assert!(!old.by_hand && old.own.is_none());
     }
 }
