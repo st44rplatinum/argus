@@ -160,6 +160,28 @@ pub fn register(current: &Scan, prior: &Scan, stage: impl FnMut(&str)) -> Result
     Ok(result["registered_series_uid"].as_str().context("no aligned series in the result")?.to_string())
 }
 
+/// Where a lesion marked on an earlier scan is on the current one.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Place {
+    pub point: [f64; 3],
+    /// whether the same kind of lesion was measured there
+    pub found: bool,
+}
+
+/// Find lesions marked on `earlier` (points in it, mm) on the current scan.
+pub fn place(current: &Scan, earlier: &Scan, points: &[[f64; 3]]) -> Result<Vec<Place>> {
+    let request = json!({
+        "model": "place",
+        "study_uid": current.study_uid,
+        "series_uid": current.series_uid,
+        "prior_study_uid": earlier.study_uid,
+        "prior_series_uid": earlier.series_uid,
+        "points": points,
+    });
+    let mut result = run_job(request, |_| {})?;
+    Ok(serde_json::from_value(result["places"].take())?)
+}
+
 /// Follow lesions (points in the current scan, mm) through every earlier scan.
 pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl FnMut(&str)) -> Result<Track> {
     let priors: Vec<Value> = priors

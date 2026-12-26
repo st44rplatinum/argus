@@ -21,7 +21,7 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel, Weak};
 
 use dose::Dose;
-use service::{Margins, Measured, Scan};
+use service::{Margins, Measured, Place, Scan};
 use store::{Lesion, Ruler};
 use timeline::{Measurement, Outline, Spread, Track, change, summary, within};
 use volume::{Volume, Window};
@@ -91,6 +91,9 @@ struct View {
     tracking: Option<String>,
     /// bumped whenever the lesions change, so an old result is dropped
     generation: u64,
+    unplaced: Option<Unplaced>,
+    /// numbers of the lesions not found on this scan, which have no size here
+    lost: Vec<usize>,
     check: Option<Check>,
     /// earlier scans as stored, for Check
     natives: HashMap<String, Volume>,
@@ -107,6 +110,14 @@ struct View {
     importing: bool,
 }
 
+/// Lesions marked while an earlier scan was the current one, until they are
+/// found on this one.
+struct Unplaced {
+    lesions: Vec<Lesion>,
+    /// the scan their points are on, None once Argus can't use it
+    scan: Option<Scan>,
+}
+
 /// What a loading thread sends back. Each carries what it was for, so an
 /// answer that arrives after the doctor moved on is dropped.
 enum Loaded {
@@ -117,6 +128,7 @@ enum Loaded {
     Prior(String, anyhow::Result<Volume>),
     TrackStage(u64, String),
     Track(u64, anyhow::Result<Track>),
+    Placed(u64, anyhow::Result<Vec<Place>>),
     Native(String, anyhow::Result<Volume>),
     /// scan, lesion number, its point, and what was measured there
     Measured(String, usize, [f64; 3], anyhow::Result<Measured>),
@@ -291,6 +303,8 @@ fn change_margins(ui: &AppWindow, view: &mut View, margins: Margins, send: &Send
 fn measure(view: &View, lesions: Vec<Lesion>, send: &Sender<Loaded>, ui: &Weak<AppWindow>) {
     let Some(scan) = view.patient.first().cloned() else { return };
     let margins = view.margins_mm;
+    // where a lesion wasn't found, a size would be of something else
+    let lesions: Vec<Lesion> = lesions.into_iter().filter(|l| !view.lost.contains(&l.id)).collect();
     spawn(send, ui, move |deliver| {
         for lesion in lesions {
             let result = service::measure(&scan, lesion.point, margins);
@@ -352,6 +366,13 @@ fn marked_at(lesions: &[Lesion], measured: &HashMap<usize, Result<Measured, Stri
         near || edges.any(|(s, edge)| s == slice && inside(edge, row, column))
     });
     found.map(|l| l.id)
+}
+
+/// The nearest lesion not found on this scan, if it is within 15 mm of a click.
+fn lost_near(lesions: &[Lesion], lost: &[usize], point: [f64; 3]) -> Option<usize> {
+    let away = |l: &Lesion| (0..3).map(|k| (l.point[k] - point[k]).powi(2)).sum::<f64>().sqrt();
+    let near = lesions.iter().filter(|l| lost.contains(&l.id) && away(l) <= 15.0);
+    near.min_by(|a, b| away(a).total_cmp(&away(b))).map(|l| l.id)
 }
 
 /// Whether (row, column) lies within an outline's edge pixels, across and down.
@@ -495,7 +516,9 @@ fn panel(ui: &AppWindow, view: &View) {
 
     let Some(track) = &view.track else {
         ui.set_hint(
-            if marked == 0 {
+            if let Some((lesions, scan)) = view.placing() {
+                format!("Finding the {} from {} on this scan. This takes 1-2 minutes.", plural(lesions.len(), "lesion"), pretty_date(&scan.study_date))
+            } else if marked == 0 {
                 "Turn on Mark lesion, then click each lesion on the current scan.".to_string()
             } else {
                 format!("{} marked. Track measures each one in every earlier scan.", plural(marked, "lesion"))
@@ -510,6 +533,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 colour: ui_colour(colour(l.id)),
                 latest: match view.measured.get(&l.id) {
                     Some(Ok(m)) => format!("{} × {:.1} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref()), m.short_axis_mm),
+                    _ if view.lost.contains(&l.id) => "not found".into(),
                     Some(Err(_)) => "not measured".into(),
                     None => "measuring…".into(),
                 }
@@ -755,6 +779,8 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
     view.track = None;
     view.tracking = None;
     view.generation += 1;
+    view.unplaced = None;
+    view.lost.clear();
     view.measured.clear();
     view.announce = None;
     view.marking = false;
@@ -767,25 +793,45 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
 /// Keep the open patient's work for next time.
 fn persist(ui: &AppWindow, view: &View) {
     let Some(current) = view.patient.first() else { return };
+    // lesions not placed on this scan yet are only in the file
+    if view.unplaced.is_some() && view.lesions.is_empty() {
+        return;
+    }
     let saved = store::Saved {
         lesions: view.lesions.clone(),
         rulers: view.rulers.clone(),
         series: view.patient.iter().map(|s| s.series_uid.clone()).collect(),
         track: view.track.clone(),
+        lost: view.lost.clone(),
     };
     if let Err(e) = store::save(&current.patient_id, &saved) {
         ui.set_status(format!("Could not save this patient's lesions: {e}").into());
     }
 }
 
-/// What was marked and measured last time, if the scans are the same.
+/// What was marked and measured last time. Lesions marked on another scan than
+/// the current one are left in `unplaced`: their points are not places on this one.
 fn restore(view: &mut View) -> Option<String> {
     let saved = store::load(&view.patient.first()?.patient_id)?;
     let series: Vec<String> = view.patient.iter().map(|s| s.series_uid.clone()).collect();
+    if saved.series.first() != series.first() {
+        if saved.lesions.is_empty() {
+            return None;
+        }
+        let what = plural(saved.lesions.len(), "lesion");
+        let scan = view.patient.iter().find(|s| saved.series.first() == Some(&s.series_uid)).cloned();
+        let text = match &scan {
+            Some(scan) => format!("Finding the {what} from {} on this scan…", pretty_date(&scan.study_date)),
+            None => format!("Can't show the {what} from last time: Argus doesn't have the scan from that visit. Mark again on this one."),
+        };
+        view.unplaced = Some(Unplaced { lesions: saved.lesions, scan });
+        return Some(text);
+    }
     view.lesions = saved.lesions;
+    view.lost = saved.lost;
+    view.rulers = saved.rulers;
     let same = saved.series == series;
     if same {
-        view.rulers = saved.rulers;
         view.track = saved.track;
     }
     let what = match (view.lesions.len(), view.rulers.len()) {
@@ -797,8 +843,29 @@ fn restore(view: &mut View) -> Option<String> {
     Some(match (same, &view.track) {
         (true, Some(_)) => format!("Restored {what} and the last tracking result."),
         (true, None) => format!("Restored {what}."),
-        (false, _) => format!("Restored {what}. The scans have changed since, so track again."),
+        (false, _) => format!("Restored {what}. The earlier scans have changed since, so track again."),
     })
+}
+
+/// Find the lesions from an earlier scan on the current one, off the window's thread.
+fn place(view: &View, send: &Sender<Loaded>, ui: &Weak<AppWindow>) {
+    let Some((lesions, scan)) = view.placing() else { return };
+    let points: Vec<[f64; 3]> = lesions.iter().map(|l| l.point).collect();
+    let (current, earlier, generation) = (view.patient[0].clone(), scan.clone(), view.generation);
+    spawn(send, ui, move |deliver| {
+        deliver(Loaded::Placed(generation, service::place(&current, &earlier, &points)));
+    });
+}
+
+/// "Lesion 2 was not found on this scan. …", or with more, "Lesions 2 and 5 were …"
+fn lost_text(lost: &[usize]) -> String {
+    let ids: Vec<String> = lost.iter().map(|id| id.to_string()).collect();
+    let (who, it) = match ids.as_slice() {
+        [one] => (format!("Lesion {one} was"), "it is"),
+        [rest @ .., last] => (format!("Lesions {} and {last} were", rest.join(", ")), "each one is"),
+        [] => return String::new(),
+    };
+    format!("{who} not found on this scan. Turn on Mark lesion and click where {it}, or delete what is gone.")
 }
 
 fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>) {
@@ -819,6 +886,8 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     view.invalidate_dose();
     reset_lesions(ui, view);
     let restored = restore(view);
+    // before the comparison, so they come first in the queue
+    place(view, send, &ui.as_weak());
     show_scans(ui, view);
     ui.set_view_zoom(1.0);
     ui.set_view_u(0.5);
@@ -906,6 +975,8 @@ fn main() -> anyhow::Result<()> {
         track: None,
         tracking: None,
         generation: 0,
+        unplaced: None,
+        lost: vec![],
         check: None,
         natives: HashMap::new(),
         measured: HashMap::new(),
@@ -971,9 +1042,13 @@ fn main() -> anyhow::Result<()> {
     let state = view.clone();
     ui.on_toggle_marking(move || {
         let mut view = state.borrow_mut();
+        let ui = weak.unwrap();
+        if view.placing().is_some() {
+            ui.set_status("The lesions from last time are still being found on this scan. Mark new ones after that.".into());
+            return;
+        }
         view.marking = !view.marking;
         view.measuring &= !view.marking;
-        let ui = weak.unwrap();
         ui.set_marking(view.marking);
         ui.set_measuring(view.measuring);
     });
@@ -992,7 +1067,23 @@ fn main() -> anyhow::Result<()> {
         }
         let (row, column) = current.geometry.flip(row, column);
         let point = current.geometry.to_patient([view.slice as f64, row, column]);
-        if let Some(id) = marked_at(&view.lesions, &view.measured, point, [view.slice, row as usize, column as usize]) {
+        let marked = marked_at(&view.lesions, &view.measured, point, [view.slice, row as usize, column as usize]);
+        let lost = lost_near(&view.lesions, &view.lost, point);
+        if let (Some(id), true) = (lost, marked.is_none_or(|id| view.lost.contains(&id))) {
+            // it keeps its number
+            view.lost.retain(|l| *l != id);
+            let Some(lesion) = view.lesions.iter_mut().find(|l| l.id == id) else { return };
+            lesion.point = point;
+            let lesion = lesion.clone();
+            view.announce = Some(id);
+            measure(&view, vec![lesion], &sender, &ui.as_weak());
+            ui.set_status(format!("Lesion {id} is now where you clicked. Measuring…").into());
+            persist(&ui, &view);
+            show(&ui, &view);
+            panel(&ui, &view);
+            return;
+        }
+        if let Some(id) = marked {
             ui.set_status(format!("That is lesion {id}, already marked. To mark it again, delete it first.").into());
             return;
         }
@@ -1005,6 +1096,8 @@ fn main() -> anyhow::Result<()> {
         view.track = None;
         view.tracking = None;
         view.generation += 1;
+        // whatever could not be placed is given up
+        view.unplaced = None;
         if view.check.is_some() {
             leave_check(&ui, &mut view);
         }
@@ -1037,6 +1130,7 @@ fn main() -> anyhow::Result<()> {
         }
         let gone = view.lesions.remove(c);
         view.measured.remove(&gone.id);
+        view.lost.retain(|id| *id != gone.id);
         let mut emptied = false;
         if let Some(track) = view.track.as_mut() {
             track.lesions.retain(|l| l.id != gone.id);
@@ -1188,6 +1282,11 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
         if view.lesions.is_empty() || view.patient.len() < 2 || view.tracking.is_some() {
+            return;
+        }
+        // tracking follows what is on this scan, so each one has to be there
+        if !view.lost.is_empty() {
+            ui.set_status(lost_text(&view.lost).into());
             return;
         }
         view.generation += 1;
@@ -1457,6 +1556,46 @@ fn main() -> anyhow::Result<()> {
                     show(&ui, &view);
                     panel(&ui, &view);
                 }
+                Loaded::Placed(generation, result) => {
+                    if generation != view.generation {
+                        continue;
+                    }
+                    let Some(Unplaced { mut lesions, .. }) = view.unplaced.take() else { continue };
+                    match result {
+                        Ok(places) => {
+                            for (lesion, place) in lesions.iter_mut().zip(places) {
+                                lesion.point = place.point;
+                                if !place.found {
+                                    view.lost.push(lesion.id);
+                                }
+                            }
+                            let found = lesions.len() - view.lost.len();
+                            view.lesions = lesions;
+                            ui.set_status(
+                                match (found, view.lost.is_empty()) {
+                                    (0, _) => lost_text(&view.lost),
+                                    (_, true) => format!("Found {} from last time on this scan. Check each outline, then track.", plural(found, "lesion")),
+                                    (_, false) => format!("Found {} from last time. {}", plural(found, "lesion"), lost_text(&view.lost)),
+                                }
+                                .into(),
+                            );
+                            persist(&ui, &view);
+                            // otherwise they are measured when the scan arrives
+                            if view.current.is_some() {
+                                measure(&view, view.lesions.clone(), &sender, &ui.as_weak());
+                            }
+                        }
+                        Err(error) => {
+                            ui.set_status(
+                                format!("Could not find the lesions from last time on this scan: {error}. Mark them again, or open the patient again to retry.").into(),
+                            );
+                            // still in the file until new ones are marked
+                            view.unplaced = Some(Unplaced { lesions, scan: None });
+                        }
+                    }
+                    show(&ui, &view);
+                    panel(&ui, &view);
+                }
                 Loaded::Measured(uid, id, point, result) => {
                     // a lesion deleted since, or its number given to a new one
                     if current_uid.as_ref() != Some(&uid) || !view.lesions.iter().any(|l| l.id == id && l.point == point) {
@@ -1561,6 +1700,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 impl View {
+    /// The lesions being looked for on the current scan, and the scan they were marked on.
+    fn placing(&self) -> Option<(&[Lesion], &Scan)> {
+        let unplaced = self.unplaced.as_ref()?;
+        Some((unplaced.lesions.as_slice(), unplaced.scan.as_ref()?))
+    }
+
     fn invalidate_dose(&mut self) {
         self.dose = None;
         self.dose_request_id += 1;
@@ -1696,5 +1841,25 @@ mod tests {
     fn dates_are_days_apart() {
         assert_eq!(days("19700101"), 0.0);
         assert_eq!(days("20240701") - days("20240101"), 182.0);
+    }
+
+    #[test]
+    fn a_click_near_a_lost_lesion_is_that_lesion() {
+        let lesions: Vec<Lesion> = serde_json::from_str(
+            r#"[{"id": 1, "point": [0, 0, 0]}, {"id": 2, "point": [10, 0, 0]}, {"id": 4, "point": [30, 0, 0]}]"#,
+        )
+        .unwrap();
+        // 1 is nearer, but it was found
+        assert_eq!(lost_near(&lesions, &[2, 4], [2.0, 0.0, 0.0]), Some(2));
+        assert_eq!(lost_near(&lesions, &[2, 4], [22.0, 0.0, 0.0]), Some(4));
+        assert_eq!(lost_near(&lesions, &[2, 4], [30.0, 16.0, 0.0]), None);
+        assert_eq!(lost_near(&lesions, &[], [10.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn lost_lesions_are_named() {
+        assert!(lost_text(&[2]).starts_with("Lesion 2 was not found on this scan."));
+        assert!(lost_text(&[2, 5]).starts_with("Lesions 2 and 5 were not found"));
+        assert!(lost_text(&[1, 2, 5]).starts_with("Lesions 1, 2 and 5 were not found"));
     }
 }

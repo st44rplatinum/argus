@@ -91,7 +91,7 @@ class SegmentRequest(BaseModel):
     phase_centred: bool = False
     exclude_case: str | None = None
 
-    # register / lesion_change: study_uid and series_uid are the current scan
+    # register / lesion_change / place: study_uid and series_uid are the current scan
     prior_study_uid: str | None = None
     prior_series_uid: str | None = None
     prior_study_date: str | None = None
@@ -100,6 +100,7 @@ class SegmentRequest(BaseModel):
     point: list[float] | None = None
 
     # track: one point per lesion, and every earlier scan to follow them through
+    # place: the points are where the lesions were marked on the prior
     points: list[list[float]] | None = None
     priors: list[dict] | None = None
     study_date: str | None = None
@@ -330,7 +331,7 @@ def create_job(request: SegmentRequest):
             "exclude_case": request.exclude_case,
             "index": load().version,
         }
-    elif request.model in ("register", "lesion_change"):
+    elif request.model in ("register", "lesion_change", "place"):
         if not (request.prior_study_uid and request.prior_series_uid):
             raise HTTPException(422, f"{request.model} needs prior_study_uid and prior_series_uid")
         parameters = {"prior_series_uid": request.prior_series_uid}
@@ -338,6 +339,10 @@ def create_job(request: SegmentRequest):
             if request.point is None or len(request.point) != 3:
                 raise HTTPException(422, "lesion_change needs a 3D point")
             parameters["point"] = [round(v, 2) for v in request.point]
+        if request.model == "place":
+            if not request.points or any(len(p) != 3 for p in request.points):
+                raise HTTPException(422, "place needs 3D points")
+            parameters["points"] = [[round(v, 2) for v in p] for p in request.points]
     elif request.model == "track":
         if not request.points or not request.priors:
             raise HTTPException(422, "track needs points and priors")
@@ -372,7 +377,7 @@ def create_job(request: SegmentRequest):
         # each pair of scans is registered once and shared with the other jobs
         for prior in payload["priors"]:
             prior["registration_key"] = registration_key(request.series_uid, prior["series_uid"])
-    if request.model == "lesion_change":
+    if request.model in ("lesion_change", "place"):
         payload["registration_key"] = registration_key(
             request.series_uid, request.prior_series_uid
         )

@@ -22,6 +22,18 @@ def test_lesion_change_finds_the_register_jobs_transform():
     )
 
 
+def test_place_shares_the_register_jobs_transform(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main.db, "find_cached_result", lambda key: None)
+    monkeypatch.setattr(main.jobs, "submit_job", lambda payload: {"payload": payload})
+    request = main.SegmentRequest(
+        model="place", study_uid="s2", series_uid="cur",
+        prior_study_uid="s1", prior_series_uid="pri", points=[[1.0, 2.0, 3.0]],
+    )
+    assert main.create_job(request)["payload"]["registration_key"] == registration_key("cur", "pri")
+
+
 def test_code_version_changes_with_the_code(tmp_path):
     from app.cache import code_version
 

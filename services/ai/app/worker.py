@@ -25,6 +25,7 @@ TASKS = {
     "register": "registration",
     "lesion_change": "lesion_change",
     "track": "track",
+    "place": "place",
     "import": "import_scans",
 }
 

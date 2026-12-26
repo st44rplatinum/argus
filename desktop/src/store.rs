@@ -32,12 +32,15 @@ pub struct Saved {
     pub lesions: Vec<Lesion>,
     #[serde(default)]
     pub rulers: Vec<Ruler>,
-    /// the patient's scans when this was saved; rulers and the result only
-    /// hold for those
+    /// the patient's scans when this was saved, the current one first. Points
+    /// and rulers are on that one, the result holds for all of them.
     #[serde(default)]
     pub series: Vec<String>,
     #[serde(default)]
     pub track: Option<Track>,
+    /// numbers of the lesions Argus could not find when it moved them here
+    #[serde(default)]
+    pub lost: Vec<usize>,
 }
 
 fn folder() -> Option<PathBuf> {
@@ -76,6 +79,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lesions_not_found_are_remembered() {
+        let saved: Saved = serde_json::from_str(r#"{"lesions": [], "lost": [2]}"#).unwrap();
+        assert_eq!(saved.lost, [2]);
+        let older: Saved = serde_json::from_str(r#"{"lesions": []}"#).unwrap();
+        assert!(older.lost.is_empty());
+    }
+
+    #[test]
     fn a_patient_comes_back_as_saved() {
         let folder = std::env::temp_dir().join(format!("argus-store-{}", std::process::id()));
         let saved = Saved {
@@ -83,6 +94,7 @@ mod tests {
             rulers: vec![Ruler { slice: 4, a: [1.0, 2.0], b: [3.0, 4.0], mm: 5.5 }],
             series: vec!["1.2".into()],
             track: None,
+            lost: vec![],
         };
         save_in(&folder, "TL/s0012", &saved).unwrap();
         let back = load_in(&folder, "TL/s0012").unwrap();
