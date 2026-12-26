@@ -274,3 +274,61 @@ def test_a_cropped_box_measures_as_the_whole_scan():
     assert got["volume_mm3"] == pytest.approx(expected["volume_mm3"])
     assert got["outline"] == expected["outline"]
     assert got["contours"] == expected["contours"]
+
+
+MIDDLE = (70.0, 70.0, 70.0)
+
+
+def ball(across, size=140):
+    """Where a ball this many mm across is, in the middle of a cube of 1 mm voxels."""
+    z, y, x = (axis - size // 2 for axis in np.ogrid[:size, :size, :size])
+    return z**2 + y**2 + x**2 <= (across / 2) ** 2
+
+
+def big_lesion(across, noise_hu=0.0):
+    """Liver at 30 HU with a dark lesion (-10) in the middle."""
+    noise = np.random.default_rng(0).normal(0, noise_hu, (140, 140, 140)) if noise_hu else 0.0
+    return sitk.GetImageFromArray((np.where(ball(across), -10.0, 30.0) + noise).astype(np.float32))
+
+
+@pytest.mark.parametrize("across, noise_hu, off_mm", [(45, 0, 0), (60, 0, 0), (50, 20, 0), (50, 20, 15), (110, 20, 0)])
+def test_a_lesion_too_big_for_the_usual_box(across, noise_hu, off_mm):
+    # the box is 41 mm, so most or all of it is lesion here
+    measured = measure_lesion(big_lesion(across, noise_hu), (70.0 + off_mm, 70.0, 70.0))
+    assert measured["long_axis_mm"] == pytest.approx(across, rel=0.06)
+    assert measured["contrast_hu"] == pytest.approx(-40, abs=5)
+    assert measured["unclear"] is False
+    json.dumps(measured)
+
+
+def test_a_big_lesion_between_liver_and_fat():
+    array = np.full((140, 140, 140), 60.0, np.float32)
+    array[:, 70:, :] = -100.0
+    array[ball(50)] = 0.0
+    measured = measure_lesion(sitk.GetImageFromArray(array), MIDDLE)
+    assert measured["long_axis_mm"] == pytest.approx(50, rel=0.06)
+
+
+def test_tracking_finds_a_lesion_that_used_to_be_bigger():
+    now = measure_lesion(big_lesion(30), MIDDLE)
+    before = measure_lesion(big_lesion(60), (76.0, 70.0, 70.0), like=now["contrast_hu"], around_hu=now["around_hu"])
+    assert before["long_axis_mm"] == pytest.approx(60, rel=0.06)
+
+
+def test_tracking_does_not_take_a_whole_organ_for_the_lesion():
+    from app.tasks.lesion_change import NotSeen
+
+    # a new bright lesion in a kidney: the earlier kidney in its fat has a like contrast
+    kidney = sitk.GetImageFromArray(np.where(ball(60), 40.0, -100.0).astype(np.float32))
+    with pytest.raises(NotSeen):
+        measure_lesion(kidney, MIDDLE, like=60.0, around_hu=40.0)
+
+
+def test_a_lesion_that_runs_into_a_wall_is_unclear():
+    from app.tasks.track import _measure
+
+    # a 20 mm node in fat, against muscle of its own HU
+    array = np.where(ball(20, 80), 40.0, -100.0).astype(np.float32)
+    array[:, 48:, :] = 40.0
+    assert _measure(sitk.GetImageFromArray(array), (40.0, 40.0, 40.0))["spread"]["unclear"] is True
+    assert _measure(liver_with_lesion()[0], (20.0, 20.0, 20.0))["spread"]["unclear"] is False

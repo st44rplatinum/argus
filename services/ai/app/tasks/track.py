@@ -9,9 +9,9 @@ from .lesion_change import measure_lesion, spread
 from .registration import transform_for
 
 
-def _measure(image, point, like=None):
-    measured = measure_lesion(image, point, like=like)
-    measured["spread"] = spread(image, point, measured["long_axis_mm"], like=like)
+def _measure(image, point, **same):
+    measured = measure_lesion(image, point, **same)
+    measured["spread"] = {**spread(image, point, measured["long_axis_mm"], **same), "unclear": measured["unclear"]}
     return measured
 
 
@@ -42,7 +42,8 @@ def run(request, progress):
     for number, point in enumerate(request["points"], start=1):
         point = tuple(map(float, point))
         now = _measure(current, point)
-        lesions.append({"id": number, "point": list(point), "contrast": now["contrast_hu"], "now": now, "rows": []})
+        same = {"like": now["contrast_hu"], "around_hu": now["around_hu"]}
+        lesions.append({"id": number, "point": list(point), "same": same, "now": now, "rows": []})
 
     for index, prior in enumerate(priors, start=1):
         progress(f"scan {index} of {len(priors)}")
@@ -53,7 +54,7 @@ def run(request, progress):
         for lesion in lesions:
             then = transform.TransformPoint(tuple(lesion["point"]))
             try:
-                lesion["rows"].append({**_row(prior["date"], _measure(image, then, like=lesion["contrast"])),
+                lesion["rows"].append({**_row(prior["date"], _measure(image, then, **lesion["same"])),
                                        "point": list(then)})
             except ValueError as exc:
                 # NotSeen: new, or too faint to tell from liver. Otherwise the

@@ -48,12 +48,21 @@ pub struct Spread {
     pub high_mm: f64,
     pub tries: usize,
     pub measured: usize,
+    /// argus can't tell where the lesion ends, so the size can be wrong
+    #[serde(default)]
+    pub unclear: bool,
 }
 
 impl Spread {
     /// How far the long axis moved from `mm`, whichever side is further.
     pub fn plus_minus(&self, mm: f64) -> f64 {
         (self.high_mm - mm).max(mm - self.low_mm)
+    }
+}
+
+impl Measurement {
+    pub fn unclear(&self) -> bool {
+        self.spread.as_ref().is_some_and(|s| s.unclear)
     }
 }
 
@@ -116,7 +125,8 @@ pub fn sums(track: &Track) -> Sums {
 }
 
 fn size(m: &Measurement) -> String {
-    format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm)
+    let note = if m.unclear() { " (edge not clear, check the outline)" } else { "" };
+    format!("{:.1} × {:.1} mm{note}", m.long_axis_mm, m.short_axis_mm)
 }
 
 /// Plain text for the report. Facts only: whether that is a response or
@@ -319,7 +329,7 @@ mod tests {
     }
 
     fn spread(low_mm: f64, high_mm: f64) -> Option<Spread> {
-        Some(Spread { low_mm, high_mm, tries: 9, measured: 9 })
+        Some(Spread { low_mm, high_mm, tries: 9, measured: 9, unclear: false })
     }
 
     #[test]
@@ -337,5 +347,15 @@ mod tests {
         assert!(within(&a, &b));
         assert!(!within(&a, &c));
         assert!(!within(&a, &seen("4", 25.0)));
+    }
+
+    #[test]
+    fn an_unclear_edge_is_said_in_the_report() {
+        let unsure = Measurement { spread: Some(Spread { unclear: true, ..spread(41.0, 43.0).unwrap() }), ..seen("1", 41.6) };
+        assert_eq!(size(&unsure), "41.6 × 0.0 mm (edge not clear, check the outline)");
+        assert_eq!(size(&seen("1", 41.6)), "41.6 × 0.0 mm");
+        // saved before this was known
+        let old: Spread = serde_json::from_str(r#"{"low_mm":1,"high_mm":2,"tries":9,"measured":9}"#).unwrap();
+        assert!(!old.unclear);
     }
 }

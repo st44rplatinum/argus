@@ -490,9 +490,10 @@ fn days(date: &str) -> f64 {
     (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) as f64
 }
 
-/// "25.0 ± 0.4", or "25.0" without a spread.
+/// "25.0 ± 0.4", or "25.0" without a spread. "25.0?" when its edge isn't clear.
 fn long_axis_text(mm: f64, spread: Option<&Spread>) -> String {
     match spread {
+        Some(s) if s.unclear => format!("{mm:.1}?"),
         Some(s) => format!("{mm:.1} ± {:.1}", s.plus_minus(mm)),
         None => format!("{mm:.1}"),
     }
@@ -636,7 +637,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 .map(|m| match first {
                     Some(f) if m.seen => LesionRow {
                         date: pretty_date(&m.date).into(),
-                        size: format!("{:.1} × {:.1} mm", m.long_axis_mm, m.short_axis_mm).into(),
+                        size: format!("{:.1}{} × {:.1} mm", m.long_axis_mm, if m.unclear() { "?" } else { "" }, m.short_axis_mm).into(),
                         volume: format!("{:.2} ml", m.volume_mm3 / 1000.0).into(),
                         change: if m.date == f.date { "".into() } else { change_text(f, m).into() },
                         within: m.date != f.date && within(f, m),
@@ -1671,12 +1672,14 @@ fn main() -> anyhow::Result<()> {
                                 tracked.id = lesion.id;
                             }
                             let seen_now = track.lesions.iter().filter(|l| l.at(&view.patient[0].study_date).is_some()).count();
+                            let unclear = track.lesions.iter().any(|l| l.measurements.iter().any(Measurement::unclear));
                             ui.set_status(
                                 format!(
-                                    "Tracked {} through {}, {} measured on the current scan. Click a row to see it.",
+                                    "Tracked {} through {}, {} measured on the current scan. Click a row to see it.{}",
                                     plural(track.lesions.len(), "lesion"),
                                     plural(track.dates.len(), "scan"),
-                                    seen_now
+                                    seen_now,
+                                    if unclear { " Where a size has a ?, Argus can't tell where the lesion ends." } else { "" }
                                 )
                                 .into(),
                             );
@@ -1741,9 +1744,14 @@ fn main() -> anyhow::Result<()> {
                     match &result {
                         Ok(m) if view.announce == Some(id) => ui.set_status(
                             format!(
-                                "Lesion {id}: {} × {:.1} mm. The outline is what was measured, the white line its long axis.",
+                                "Lesion {id}: {} × {:.1} mm. {}",
                                 long_axis_text(m.long_axis_mm, m.spread.as_ref()),
                                 m.short_axis_mm,
+                                if m.spread.as_ref().is_some_and(|s| s.unclear) {
+                                    "Argus can't tell where it ends, so the size can be wrong. Check the outline."
+                                } else {
+                                    "The outline is what was measured, the white line its long axis."
+                                },
                             )
                             .into(),
                         ),

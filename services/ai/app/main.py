@@ -314,9 +314,9 @@ class MeasureRequest(BaseModel):
 
 @app.post("/measure")
 def measure(request: MeasureRequest):
-    """One lesion in one scan, the way Track measures it, in well under a second."""
+    """One lesion in one scan, the way Track measures it. Well under a second, longer for a big one."""
     from .nifti import crop_to_sitk
-    from .tasks.lesion_change import measure_lesion, spread, shift
+    from .tasks.lesion_change import WIDE_MM, measure_lesion, shift, spread
 
     if len(request.point) != 3:
         raise HTTPException(422, "the point is x, y, z")
@@ -329,12 +329,12 @@ def measure(request: MeasureRequest):
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
 
-    # the 20 mm box measure_lesion grows in, the widest margin, and a little over
-    reach = 20.0 + max((sum(side) for side in zip(*request.margins_mm)), default=0.0) + 3.0
+    # the biggest box measure_lesion looks in, the widest margin, and a little over
+    reach = WIDE_MM[-1] + max((sum(side) for side in zip(*request.margins_mm)), default=0.0) + 3.0
     try:
         image, offset = crop_to_sitk(volume, request.point, reach)
         measured = measure_lesion(image, request.point, margins_mm=request.margins_mm)
-        measured["spread"] = spread(image, request.point, measured["long_axis_mm"])
+        measured["spread"] = {**spread(image, request.point, measured["long_axis_mm"]), "unclear": measured["unclear"]}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return shift(measured, offset)

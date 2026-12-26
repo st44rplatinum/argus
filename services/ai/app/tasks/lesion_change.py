@@ -44,13 +44,133 @@ class NotSeen(ValueError):
 # plain liver is weaker, fat or air next to the liver is stronger
 SAME_LESION = (0.4, 2.5)
 
+# boxes for a lesion too big for the usual one, up to about 65 and 115 mm across
+WIDE_MM = (35.0, 60.0)
+# a lesion ending this close to its box may go on outside it
+EDGE_MM = 2.0
+# contrast this many times the noise is a lesion, less can be the noise itself
+CLEAR = 3.0
+# liver differs by less than this between contrast phases, liver and fat by more
+SAME_SURROUNDINGS = 75.0
 
-def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5):
+
+def _noise(values, step):
+    """The noise in HU, from pixels `step` columns apart, which are mostly the same tissue."""
+    import numpy as np
+
+    return float(np.median(np.abs(values[:, :, step:] - values[:, :, :-step]))) * 1.4826 / 2**0.5
+
+
+def _reaches(mask, spacing_zyx):
+    """Whether a mask comes within EDGE_MM of a side of its box."""
+    import numpy as np
+
+    for axis, step in enumerate(spacing_zyx):
+        near = int(np.ceil(EDGE_MM / step))
+        side = np.moveaxis(mask, axis, 0)
+        if side[:near].any() or side[-near:].any():
+            return True
+    return False
+
+
+def _piece(mask, where):
+    """The connected piece of a mask with the most of `where` in it, None if none has any."""
+    import numpy as np
+    from scipy import ndimage
+
+    labels, _ = ndimage.label(mask)
+    found = labels[mask & where]
+    return labels == np.bincount(found).argmax() if found.size else None
+
+
+def _box(image, index, radius_mm):
+    """The box around a voxel, smoothed, and where it starts, as (x, y, z)."""
+    import numpy as np
+    import SimpleITK as sitk
+
+    radius = np.ceil(radius_mm / np.asarray(image.GetSpacing())).astype(int)
+    lower = np.maximum(index - radius, 0)
+    upper = np.minimum(index + radius + 1, np.asarray(image.GetSize()))
+    roi = sitk.RegionOfInterest(image, [int(v) for v in upper - lower], [int(v) for v in lower])
+    # in a grainy scan the raw seed voxel can miss its own threshold, and the
+    # lesion comes back empty
+    return sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), SMOOTH_MM), lower
+
+
+def _wide(image, index, seed, noise, like, around_hu, edge):
+    """A lesion too big for the usual box: (mask, lower, contrast, around), or None.
+
+    Most of that box is lesion, so its median says nothing about what is
+    around it. So the other way round: first the piece of tissue the seed is
+    in, then what lies 3 to 8 mm outside that. None when no box holds the
+    piece, which is plain liver, or a lesion that looks like what it touches.
+    """
+    import numpy as np
+    import SimpleITK as sitk
+    from scipy import ndimage
+
+    spacing = np.asarray(image.GetSpacing())
+    band = max(5.0, 2.5 * noise)
+    for radius_mm in WIDE_MM:
+        roi, lower = _box(image, index, radius_mm)
+        values = sitk.GetArrayFromImage(roi)
+        from_seed = [(np.arange(n) - at) * step for n, at, step in zip(values.shape, (seed - lower)[::-1], spacing[::-1])]
+        near = sum(d**2 for d in np.meshgrid(*from_seed, indexing="ij", sparse=True)) <= SNAP_MM**2
+        inside = float(np.median(values[near]))
+
+        # fill pinholes, then drop what is thinner than 4 mm: vessels, and the
+        # liver's blurred surface, which can have the lesion's own HU
+        piece = sitk.BinaryThreshold(roi, inside - band, inside + band)
+        piece = sitk.BinaryMorphologicalClosing(piece, [1, 1, 1])
+        piece = sitk.BinaryMorphologicalOpening(piece, [int(np.ceil(2.0 / step)) for step in spacing])
+        core = _piece(sitk.GetArrayFromImage(piece) > 0, near)
+        if core is None:
+            return None
+        if not _reaches(core, spacing[::-1]):
+            break
+    else:
+        return None
+
+    away = ndimage.distance_transform_edt(~core, sampling=spacing[::-1])
+    shell = values[(away > 3) & (away <= 8)]
+    # it can touch liver on one side and fat on the other, so each side is cut
+    # halfway to its own neighbour
+    sides = {}
+    for side, part in (("up", shell[shell > inside]), ("down", shell[shell <= inside])):
+        if part.size > 0.1 * shell.size:
+            sides[side] = float(np.median(part))
+    brighter = like < 0 if like else (shell > inside).sum() > (shell <= inside).sum()
+    around = sides.get("up" if brighter else "down")
+    if around is None:
+        return None
+
+    contrast = inside - around
+    if abs(contrast) < max(5.0, CLEAR * noise):
+        return None
+    if like and not SAME_LESION[0] <= contrast / like <= SAME_LESION[1]:
+        return None
+    # a whole kidney in fat can have the contrast of a lesion in liver
+    if around_hu is not None and abs(around - around_hu) > SAME_SURROUNDINGS:
+        return None
+
+    lower_hu = inside + (sides["down"] - inside) * (1 - edge) if "down" in sides else inside - abs(contrast)
+    upper_hu = inside + (sides["up"] - inside) * (1 - edge) if "up" in sides else inside + abs(contrast)
+    # never more than 3 mm from the piece, so it can't leak
+    mask = _piece((values >= lower_hu) & (values <= upper_hu) & (away <= 3), core)
+    return None if mask is None else (mask, lower, contrast, around)
+
+
+def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5, around_hu=None):
     """Grow a lesion from a point, within a box around it so it cannot leak far.
+    One too big for that box is measured by _wide.
 
     `like` is the contrast (HU against its surroundings) the same lesion has
     in another scan. With it, only a lesion of that kind counts here, and
     NotSeen is raised when there isn't one, as for a lesion that is new.
+    `around_hu` is what its surroundings are there, for a big one.
+
+    `unclear` in the result means it reaches the edge of the box or barely
+    stands out from the noise, so its size can be wrong.
 
     `edge` is where between the surroundings (0) and the lesion (1) its edge
     is drawn. With `margins_mm`, even empty, also its outline on every slice, and
@@ -69,14 +189,7 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
         raise ValueError("edge must be between 0.0 and 1.0")
 
     spacing = np.asarray(image.GetSpacing())
-    radius = np.ceil(radius_mm / spacing).astype(int)
-    lower = np.maximum(index - radius, 0)
-    upper = np.minimum(index + radius + 1, size)
-
-    roi = sitk.RegionOfInterest(image, [int(v) for v in upper - lower], [int(v) for v in lower])
-    # in a grainy scan the raw seed voxel can miss its own threshold, and the
-    # lesion comes back empty
-    roi = sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), SMOOTH_MM)
+    roi, lower = _box(image, index, radius_mm)
     seed = _snap(roi, tuple(int(v) for v in index - lower), float(np.sign(like)) if like else 0.0)
     values = sitk.GetArrayFromImage(roi)
 
@@ -93,19 +206,29 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     around = float(np.median(values))
     contrast = inside - around
 
-    if like:
-        ratio = contrast / like
-        if not SAME_LESION[0] <= ratio <= SAME_LESION[1]:
-            raise NotSeen(f"no matching lesion here ({contrast:+.0f} HU against {like:+.0f} HU now)")
+    noise = _noise(values, max(1, int(4.0 / spacing[0])))
+    unclear = abs(contrast) < max(5.0, CLEAR * noise)
 
-    half = around + (inside - around) * edge
-    span = abs(around - inside)
-    lower_hu, upper_hu = (inside - span, half) if inside < around else (half, inside + span)
+    matches = not like or SAME_LESION[0] <= contrast / like <= SAME_LESION[1]
+    if matches:
+        half = around + (inside - around) * edge
+        span = abs(around - inside)
+        lower_hu, upper_hu = (inside - span, half) if inside < around else (half, inside + span)
 
-    grown = sitk.ConnectedThreshold(roi, seedList=[seed], lower=lower_hu, upper=upper_hu, replaceValue=1)
+        grown = sitk.ConnectedThreshold(roi, seedList=[seed], lower=lower_hu, upper=upper_hu, replaceValue=1)
 
-    # sitk arrays are [z, y, x]
-    mask = sitk.GetArrayFromImage(grown) > 0
+        # sitk arrays are [z, y, x]
+        mask = sitk.GetArrayFromImage(grown) > 0
+        unclear = unclear or _reaches(mask, spacing[::-1])
+
+    if unclear:
+        wide = _wide(image, index, lower + seed, noise, like, around_hu, edge)
+        if wide:
+            mask, lower, contrast, around = wide
+            matches, unclear = True, False
+
+    if not matches:
+        raise NotSeen(f"no matching lesion here ({contrast:+.0f} HU against {like:+.0f} HU now)")
     if not mask.any():
         raise NotSeen("too faint against the noise to measure here")
     axes = axial_axes(mask, spacing[::-1])
@@ -115,6 +238,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
         "long_axis_mm": axes["long_mm"],
         "short_axis_mm": axes["short_mm"],
         "contrast_hu": contrast,
+        "around_hu": around,
+        "unclear": unclear,
         # kept for older results and the panel's first column
         "diameter_mm": axes["long_mm"],
         "outline": _outline(mask, axes, lower),
@@ -124,10 +249,10 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     return result
 
 
-def spread(image, point, long_axis_mm, like=None):
+def spread(image, point, long_axis_mm, like=None, around_hu=None):
     """The long axis measured nine ways: the usual one, the edge drawn at 40%
     and 60%, and from six points NUDGE_MM away. A try that finds no lesion is
-    skipped. `like` as for the main measurement.
+    skipped. `like` and `around_hu` as for the main measurement.
     """
     import numpy as np
 
@@ -140,7 +265,7 @@ def spread(image, point, long_axis_mm, like=None):
     values = [float(long_axis_mm)]
     for kwargs in tries:
         try:
-            values.append(float(measure_lesion(image, like=like, **kwargs)["long_axis_mm"]))
+            values.append(float(measure_lesion(image, like=like, around_hu=around_hu, **kwargs)["long_axis_mm"]))
         except ValueError:
             pass
     return {"low_mm": min(values), "high_mm": max(values), "tries": len(tries) + 1, "measured": len(values)}
