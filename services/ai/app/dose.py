@@ -81,6 +81,9 @@ class DoseVolume:
 
     slices_reversed: bool = False
 
+    # the program that wrote the file, empty when it doesn't say
+    made_by: str = ""
+
     @property
     def shape(self) -> tuple[int, int, int]:
         return self.gy.shape
@@ -182,6 +185,16 @@ def _validate_frame_of_reference(
         )
 
     return frame_uid
+
+
+def _made_by(dataset: Dataset) -> str:
+    """maker and model, e.g. "Varian Medical Systems Eclipse"."""
+
+    names = [
+        str(getattr(dataset, keyword, "") or "").strip()
+        for keyword in ("Manufacturer", "ManufacturerModelName")
+    ]
+    return " ".join(name for name in names if name)
 
 
 def _assemble(dataset: Dataset) -> DoseVolume:
@@ -391,6 +404,7 @@ def _assemble(dataset: Dataset) -> DoseVolume:
         sop_uid=str(dataset.SOPInstanceUID),
         frame_of_reference_uid=str(dataset.FrameOfReferenceUID),
         slices_reversed=slices_reversed,
+        made_by=_made_by(dataset),
     )
 
 

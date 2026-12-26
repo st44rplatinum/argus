@@ -212,7 +212,8 @@ pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl F
 }
 
 /// The plan's dose for a scan. None when its study has none, which is normal.
-pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<Dose>> {
+/// with it, the program that wrote the file, empty when it doesn't say.
+pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<(Dose, String)>> {
     let response = get("/dose").query("study_uid", study_uid).query("series_uid", series_uid).call();
     let response = match response {
         Ok(response) => response,
@@ -227,8 +228,9 @@ pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<Dose>> {
 
     let header = response.header("X-Geometry").context("no geometry")?;
     let geometry: Geometry = serde_json::from_str(header)?;
+    let from: String = response.header("X-Dose-From").and_then(|name| serde_json::from_str(name).ok()).unwrap_or_default();
 
     let mut bytes = Vec::new();
     response.into_reader().read_to_end(&mut bytes)?;
-    Ok(Some(Dose::from_bytes(geometry, &bytes)?))
+    Ok(Some((Dose::from_bytes(geometry, &bytes)?, from)))
 }

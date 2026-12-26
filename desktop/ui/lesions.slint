@@ -1,5 +1,6 @@
 import { SpinBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { LegendItem } from "viewport.slint";
 
 export struct ChartLine {
     colour: color,
@@ -225,6 +226,36 @@ component MmRow inherits HorizontalLayout {
     Small { text: "mm"; color: Theme.text-secondary; }
 }
 
+/// how many gy 100 % is. plain text, so 57,0 works as well as 57.0
+component DoseCell inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    // enter: give the keys back to the image
+    callback entered();
+    // the keys went somewhere else
+    callback left();
+
+    width: 56px;
+    height: 24px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.background;
+
+    input := TextInput {
+        single-line: true;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: Theme.text-primary;
+        font-size: 12px;
+        edited => { root.edited(self.text); }
+        accepted => { root.entered(); }
+        changed has-focus => {
+            if self.has-focus { self.select-all(); } else { root.left(); }
+        }
+    }
+}
+
 /// The lesions, their sizes over time, and the sum.
 export component LesionPanel inherits Rectangle {
     in property <string> hint;
@@ -252,6 +283,17 @@ export component LesionPanel inherits Rectangle {
     in-out property <bool> van-herk-open;
     in-out property <[string]> systematic;
     in-out property <[string]> random;
+    // the plan's dose: its lines, what 100 % is, and where it comes from
+    in property <bool> has-dose;
+    in property <bool> isodose;
+    in-out property <string> dose-text;
+    in property <string> dose-note;
+    in property <string> dose-from;
+    in property <[LegendItem]> dose-lines;
+    callback toggle-isodose();
+    callback dose-edited(string);
+    callback dose-entered();
+    callback dose-left();
     callback check(int, int);
     callback toggle-margins();
     callback delete(int);
@@ -272,6 +314,52 @@ export component LesionPanel inherits Rectangle {
             alignment: start;
             padding: 14px;
             spacing: 8px;
+
+            // above the lesions: a patient with none marked can still have a plan
+            if root.has-dose: Heading { text: "DOSE"; }
+            if root.has-dose: Check {
+                checked: root.isodose;
+                text: "Show dose";
+                clicked => { root.toggle-isodose(); }
+            }
+            if root.has-dose && root.isodose: VerticalLayout {
+                padding-left: 26px;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    padding-bottom: 4px;
+                    Small { text: "100 % ="; }
+                    DoseCell {
+                        text <=> root.dose-text;
+                        edited(text) => { root.dose-edited(text); }
+                        entered => { root.dose-entered(); }
+                        left => { root.dose-left(); }
+                    }
+                    Small { text: "Gy"; color: Theme.text-secondary; horizontal-stretch: 1; }
+                }
+                for line in root.dose-lines: HorizontalLayout {
+                    height: 18px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 18px;
+                        Rectangle { width: 18px; height: 2px; background: line.colour; }
+                    }
+                    Small { text: line.text; horizontal-stretch: 1; }
+                }
+            }
+            if root.has-dose && root.isodose: Text {
+                text: root.dose-note;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.has-dose: Text {
+                text: root.dose-from;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.has-dose: Rectangle { height: 1px; background: Theme.border; }
 
             HorizontalLayout {
                 Heading { text: "LESIONS OVER TIME"; horizontal-stretch: 1; }

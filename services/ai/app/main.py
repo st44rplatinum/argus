@@ -254,7 +254,11 @@ def dose(study_uid: str, series_uid: str):
     return Response(
         loaded.gy.astype("<f4").tobytes(),
         media_type="application/octet-stream",
-        headers={"X-Geometry": json.dumps(geometry, separators=(",", ":"))},
+        headers={
+            "X-Geometry": json.dumps(geometry, separators=(",", ":")),
+            # json keeps it plain ascii, which a header has to be
+            "X-Dose-From": json.dumps(loaded.made_by),
+        },
     )
 
 

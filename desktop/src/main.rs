@@ -69,6 +69,29 @@ struct Check {
     slice: Option<usize>,
 }
 
+/// a plan's dose, and what its lines are drawn from. all of it goes with the
+/// scan, so a dose typed for one patient is never used for the next.
+struct ShownDose {
+    dose: Dose,
+    /// the program that made the plan
+    from: String,
+    highest: f32,
+    /// what 100 % is, once typed. until then it's the highest dose
+    prescribed: Option<f32>,
+    /// the dose at every pixel of the slice last drawn, and which slice
+    plane: RefCell<Option<(usize, Vec<Option<f32>>)>>,
+}
+
+impl ShownDose {
+    fn new(dose: Dose, from: String) -> Self {
+        Self { highest: dose.highest(), dose, from, prescribed: None, plane: RefCell::new(None) }
+    }
+
+    fn gy(&self, percent: f32) -> f32 {
+        self.prescribed.unwrap_or(self.highest) * percent / 100.0
+    }
+}
+
 /// What is on screen now.
 struct View {
     scans: Vec<Scan>,
@@ -80,9 +103,11 @@ struct View {
     compare: Option<usize>,
     current: Option<Volume>,
     /// the plan's dose for the current scan, if it has one
-    dose: Option<Dose>,
+    dose: Option<ShownDose>,
     /// bumped whenever the current scan changes, so an old dose is dropped
     dose_request_id: u64,
+    /// whether the isodose lines are drawn
+    isodose: bool,
     /// the prior, aligned onto the current scan's grid
     prior: Option<Volume>,
     slice: usize,
@@ -143,8 +168,8 @@ enum Loaded {
     ImportStage(String),
     /// None when no folder was picked
     Imported(anyhow::Result<Option<import::Imported>>),
-    /// None when the study has no dose
-    DoseLoaded(u64, anyhow::Result<Option<Dose>>),
+    /// None when the study has no dose, else the dose and the program it's from
+    DoseLoaded(u64, anyhow::Result<Option<(Dose, String)>>),
 }
 
 pub fn pretty_date(d: &str) -> String {
@@ -221,7 +246,7 @@ fn probe_text(view: &View, which: usize) -> String {
 
     // only on the current scan: the plan wasn't made on the earlier one
     if which == 0 {
-        if let Some(gy) = view.dose.as_ref().and_then(|dose| dose_at(dose, volume, slice, x, y)) {
+        if let Some(gy) = view.dose.as_ref().and_then(|shown| dose_at(&shown.dose, volume, slice, x, y)) {
             text.push_str(&format!(" · {gy:.1} Gy"));
         }
     }
@@ -232,6 +257,43 @@ fn probe_text(view: &View, which: usize) -> String {
 fn dose_at(dose: &Dose, volume: &Volume, slice: usize, x: f32, y: f32) -> Option<f32> {
     let (row, column) = volume.geometry.flip(y.floor() as f64, x.floor() as f64);
     dose.at(volume.geometry.to_patient([slice as f64, row, column]))
+}
+
+/// draw the isodose lines of one slice of the current scan
+fn paint_dose(rgba: &mut [u8], volume: &Volume, shown: &ShownDose, slice: usize) {
+    let mut kept = shown.plane.borrow_mut();
+    // worked out once per slice, not again for every change of window
+    if kept.as_ref().is_none_or(|(of, _)| *of != slice) {
+        *kept = Some((slice, shown.dose.on_slice(&volume.geometry, slice)));
+    }
+    let Some((_, plane)) = kept.as_ref() else { return };
+    // lowest first, so the higher dose stays on top where two lines meet
+    for (percent, c) in dose::LEVELS.iter().rev() {
+        paint_edge(rgba, volume, &dose::line(plane, volume.geometry.shape[2], shown.gy(*percent)), *c);
+    }
+}
+
+/// what 100 % is now, under its box
+fn dose_note(shown: &ShownDose) -> String {
+    match shown.prescribed {
+        Some(_) => format!("The highest dose in the file is {:.1} Gy.", shown.highest),
+        None => format!("100 % is now the highest dose in the file, {:.1} Gy. Type the prescribed dose to change it.", shown.highest),
+    }
+}
+
+/// the dose part of the panel, except the box, which may be being typed in
+fn dose_panel(ui: &AppWindow, view: &View) {
+    ui.set_has_dose(view.dose.is_some());
+    let Some(shown) = &view.dose else { return };
+    let from = if shown.from.is_empty() { "a program the file doesn't name" } else { shown.from.as_str() };
+    let lines = dose::LEVELS
+        .iter()
+        .map(|(percent, c)| LegendItem { text: format!("{percent:.0} % · {:.1} Gy", shown.gy(*percent)).into(), colour: ui_colour(*c) })
+        .collect();
+    ui.set_isodose(view.isodose);
+    ui.set_dose_from(format!("Dose from {from}. Argus only shows it.").into());
+    ui.set_dose_note(dose_note(shown).into());
+    ui.set_dose_lines(model(lines));
 }
 
 /// The value drawn at image pixel (x, y) of a slice as shown.
@@ -401,6 +463,10 @@ fn show(ui: &AppWindow, view: &View) {
     let current_date = &view.patient[0].study_date;
 
     let mut rgba = current.render(view.slice, view.window);
+    // first, so the lesion's own rings end on top
+    if let (true, Some(shown)) = (view.isodose, &view.dose) {
+        paint_dose(&mut rgba, current, shown, view.slice);
+    }
     // outlines on this slice, which move each lesion's number off its ring
     let mut drawn: Vec<(usize, Outline)> = vec![];
     for lesion in &view.lesions {
@@ -528,6 +594,7 @@ fn panel(ui: &AppWindow, view: &View) {
     ui.set_can_track(marked > 0 && priors > 0 && view.tracking.is_none() && view.current.is_some());
     ui.set_can_copy(view.track.is_some() && view.tracking.is_none());
     ui.set_can_edit(view.tracking.is_none());
+    dose_panel(ui, view);
     ui.set_track_label(
         match &view.tracking {
             Some(stage) => format!("Tracking… {stage}"),
@@ -1057,6 +1124,7 @@ fn main() -> anyhow::Result<()> {
         importing: false,
         dose: None,
         dose_request_id: 0,
+        isodose: false,
     }));
 
     // Loading happens on other threads, so the window never freezes.
@@ -1302,6 +1370,36 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         ui.set_margins(view.margins);
         show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_toggle_isodose(move || {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        view.isodose = !view.isodose;
+        dose_panel(&ui, &view);
+        show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_dose_edited(move |text| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let Some(shown) = view.dose.as_mut() else { return };
+        shown.prescribed = dose::prescribed(&text);
+        dose_panel(&ui, &view);
+        show(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_dose_left(move || {
+        // left empty, or with no dose in it: show the one in use
+        if let Some(shown) = state.borrow().dose.as_ref().filter(|shown| shown.prescribed.is_none()) {
+            weak.unwrap().set_dose_text(format!("{:.1}", shown.highest).into());
+        }
     });
 
     let weak = ui.as_weak();
@@ -1795,9 +1893,14 @@ fn main() -> anyhow::Result<()> {
                         continue;
                     }
                     match result {
-                        Ok(Some(dose)) => {
-                            view.dose = Some(dose);
-                            ui.set_status("This scan has a dose from its plan. The mouse shows its Gy next to the HU.".into());
+                        Ok(Some((dose, from))) => {
+                            let shown = ShownDose::new(dose, from);
+                            ui.set_dose_text(format!("{:.1}", shown.highest).into());
+                            view.dose = Some(shown);
+                            ui.set_status("This scan has a dose from its plan. The mouse shows its Gy next to the HU, and Show dose draws its lines.".into());
+                            dose_panel(&ui, &view);
+                            // the lines may still be on from the patient before
+                            show(&ui, &view);
                         }
                         Ok(None) => {}
                         Err(error) => ui.set_status(format!("This scan's dose can't be shown: {error:#}").into()),
@@ -1873,6 +1976,45 @@ mod tests {
         let turned = Volume::from_bytes(grid([6.0, 6.0, 0.0], [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]), &[0; 96]).unwrap();
         assert_eq!(dose_at(&dose, &turned, 1, 2.5, 3.2), Some(132.0));
     }
+
+    /// 1 gy more every column, and 10 more every slice
+    fn rising() -> ShownDose {
+        let geometry = Geometry { shape: [2, 2, 101], spacing: [3.0, 1.0, 1.0], origin: [0.0; 3], orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] };
+        let gy = (0..404).map(|i| (i / 202 * 10 + i % 101) as f32).collect();
+        ShownDose::new(Dose { geometry, gy }, String::new())
+    }
+
+    #[test]
+    fn isodose_lines_land_where_the_dose_is() {
+        for (origin, orientation) in [([0.0; 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]), ([100.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0])] {
+            let ct = Volume::from_bytes(Geometry { shape: [2, 2, 101], spacing: [3.0, 1.0, 1.0], origin, orientation }, &[0; 808]).unwrap();
+            let mut shown = rising();
+            shown.prescribed = Some(100.0);
+            // back to the first slice at the end: the kept plane must follow
+            for (slice, more) in [(0, 0), (1, 10), (0, 0)] {
+                let before = ct.render(slice, Window::SOFT_TISSUE);
+                let mut after = before.clone();
+                paint_dose(&mut after, &ct, &shown, slice);
+                for (percent, c) in dose::LEVELS {
+                    let column = percent as usize - more;
+                    assert_eq!(after[column * 4..column * 4 + 3], c, "{percent} % on slice {slice}");
+                }
+                let painted = before.chunks(4).zip(after.chunks(4)).filter(|(b, a)| b != a).count();
+                assert_eq!(painted, 8, "four lines, two rows");
+            }
+        }
+    }
+
+    #[test]
+    fn the_highest_dose_stands_in_until_one_is_typed() {
+        let mut shown = rising();
+        assert_eq!(shown.gy(50.0), 55.0);
+        assert!(dose_note(&shown).starts_with("100 % is now the highest dose in the file, 110.0 Gy."));
+        shown.prescribed = dose::prescribed("60");
+        assert_eq!(shown.gy(50.0), 30.0);
+        assert_eq!(dose_note(&shown), "The highest dose in the file is 110.0 Gy.");
+    }
+
     use volume::Geometry;
 
     fn volume(orientation: [f64; 6]) -> Volume {

@@ -120,6 +120,13 @@ export component AppWindow inherits Window {
     property <[string]> systematic: ["", "", ""];
     property <[string]> random: ["", "", ""];
     in property <[LegendItem]> legend;
+    in property <bool> has-dose;
+    in property <bool> isodose;
+    // what's in the 100 % box, as typed
+    in-out property <string> dose-text;
+    in property <string> dose-note;
+    in property <string> dose-from;
+    in property <[LegendItem]> dose-lines;
     property <bool> about-open;
 
     // the Slint logo comes in a light and a dark version
@@ -161,6 +168,9 @@ export component AppWindow inherits Window {
     callback margin-edited(int, int, int);
     callback toggle-each-way();
     pure callback van-herk(string, string) -> string;
+    callback toggle-isodose();
+    callback dose-edited(string);
+    callback dose-left();
 
     forward-focus: keys;
 
@@ -337,6 +347,16 @@ export component AppWindow inherits Window {
                 margins-edited(ctv, ptv) => { root.margins-edited(ctv, ptv); }
                 margin-edited(ring, side, mm) => { root.margin-edited(ring, side, mm); }
                 toggle-each-way => { root.toggle-each-way(); }
+                has-dose: root.has-dose;
+                isodose: root.isodose;
+                dose-text <=> root.dose-text;
+                dose-note: root.dose-note;
+                dose-from: root.dose-from;
+                dose-lines: root.dose-lines;
+                toggle-isodose => { root.toggle-isodose(); }
+                dose-edited(text) => { root.dose-edited(text); }
+                dose-entered => { keys.focus(); }
+                dose-left => { root.dose-left(); }
                 van-herk-open <=> root.van-herk-open;
                 systematic <=> root.systematic;
                 random <=> root.random;
