@@ -22,7 +22,8 @@ for the models.
   that needs no admin rights. Each measurement shows the outline it came from,
   the results copy as a summary for the report, and each patient's lesions,
   rulers and results are still there next time. When a newer scan comes in,
-  the lesions are found again on it. A lesion is outlined and
+  the lesions are found again on it. An exam with several series is one visit,
+  and which series is measured can be changed. A lesion is outlined and
   measured as soon as it is marked. Each size comes with how much it depends
   on where the edge is drawn (25.0 ± 1.1 mm), and a change smaller than that
   is greyed out. CTV and PTV margins, set in mm, can be drawn around each

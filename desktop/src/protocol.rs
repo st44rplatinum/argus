@@ -12,7 +12,7 @@ const GIVEN: &str = "with contrast";
 const TOLERANCE_MM: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Match {
+pub enum Match {
     Same,
     Differs,
     /// something isn't known, which must not look like a match
@@ -45,7 +45,7 @@ fn match_thickness(a: &Scan, b: &Scan) -> Match {
     }
 }
 
-fn match_phase(a: &Scan, b: &Scan) -> Match {
+pub fn match_phase(a: &Scan, b: &Scan) -> Match {
     let pair = [a.phase.as_str(), b.phase.as_str()];
     if pair.contains(&"") {
         return Match::CantTell;
@@ -111,6 +111,8 @@ mod tests {
             slices: 315,
             thickness_mm,
             phase: phase.into(),
+            axial: None,
+            kernel: String::new(),
         }
     }
 

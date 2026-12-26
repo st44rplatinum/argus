@@ -76,24 +76,36 @@ def cached_load_series(study_uid: str, series_uid: str) -> Volume:
     return load_series(client(), study_uid, series_uid)
 
 
+NOT_KNOWN = {"thickness_mm": None, "axial": None, "kernel": ""}
+
+
 @lru_cache(maxsize=None)
-def slice_thickness(study_uid: str, series_uid: str) -> float | None:
-    """mm, from one slice: it isn't in what a series search returns."""
+def slice_details(study_uid: str, series_uid: str) -> dict:
+    """from one slice: they aren't in what a series search returns."""
     found = client().search_for_instances(study_uid, series_uid, limit=1)
     if not found:
-        return None
+        return NOT_KNOWN
     sop_uid = found[0]["00080018"]["Value"][0]
     metadata = client().retrieve_instance_metadata(study_uid, series_uid, sop_uid)
-    value = metadata.get("00180050", {}).get("Value") or [None]
-    return float(value[0]) if value[0] else None
+
+    def values(tag):
+        return metadata.get(tag, {}).get("Value") or [None]
+
+    thickness, directions = values("00180050")[0], values("00200037")
+    return {
+        "thickness_mm": float(thickness) if thickness else None,
+        # the same limits as in the app's volume.rs
+        "axial": all(abs(float(directions[i])) > 0.9 for i in (0, 4)) if len(directions) == 6 else None,
+        "kernel": str(values("00181210")[0] or ""),
+    }
 
 
-def thickness_or_none(scan: dict) -> float | None:
+def details_or_not_known(scan: dict) -> dict:
     try:
-        return slice_thickness(scan["study_uid"], scan["series_uid"])
+        return slice_details(scan["study_uid"], scan["series_uid"])
     except Exception:
         # shown as unknown; a missing detail must not hide the scan
-        return None
+        return NOT_KNOWN
 
 
 class SegmentRequest(BaseModel):
@@ -178,8 +190,8 @@ def scans():
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for scan, mm in zip(result, pool.map(thickness_or_none, result)):
-            scan["thickness_mm"] = mm
+        for scan, details in zip(result, pool.map(details_or_not_known, result)):
+            scan.update(details)
 
     # Stable sorts: newest first inside each patient, patients together.
     result.sort(key=lambda scan: scan["study_date"], reverse=True)

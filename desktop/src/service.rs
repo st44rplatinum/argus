@@ -29,6 +29,12 @@ pub struct Scan {
     /// contrast phase, empty when not known
     #[serde(default)]
     pub phase: String,
+    /// None when the scan doesn't say. only axial ones can be shown
+    #[serde(default)]
+    pub axial: Option<bool>,
+    /// how the images were made: "B30f" is soft, "B70f" sharp
+    #[serde(default)]
+    pub kernel: String,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,4 +1,4 @@
-"""The scan list: slice thickness and contrast phase of each scan."""
+"""The scan list: slice thickness, contrast phase and the like of each scan."""
 
 import pytest
 
@@ -42,9 +42,9 @@ def scans(monkeypatch):
         monkeypatch.setattr(main, "_client", orthanc)
         return {s["series_uid"]: s for s in main.scans()}
 
-    main.slice_thickness.cache_clear()
+    main.slice_details.cache_clear()
     yield listed
-    main.slice_thickness.cache_clear()
+    main.slice_details.cache_clear()
 
 
 def test_each_scan_says_its_thickness_and_phase(scans):
@@ -52,6 +52,18 @@ def test_each_scan_says_its_thickness_and_phase(scans):
     assert (found["2.1"]["thickness_mm"], found["2.1"]["phase"]) == (1.25, "portal venous")
     assert (found["2.2"]["thickness_mm"], found["2.2"]["phase"]) == (None, "")
     assert found["2.1"]["slices"] == 315
+
+
+def test_each_scan_says_if_it_is_axial_and_its_kernel(scans):
+    class Tagged(Orthanc):
+        def retrieve_instance_metadata(self, study_uid, series_uid, sop_uid):
+            return self.thickness[series_uid]
+
+    axial = {"00200037": {"vr": "DS", "Value": [1, 0, 0, 0, 1, 0]}, "00181210": {"vr": "SH", "Value": ["Br40d", "3"]}}
+    coronal = {"00200037": {"vr": "DS", "Value": [1, 0, 0, 0, 0, -1]}}
+    found = scans(Tagged([entry("2.1"), entry("2.2"), entry("2.3")], {"2.1": axial, "2.2": coronal, "2.3": {}}))
+    assert [found[uid]["axial"] for uid in ("2.1", "2.2", "2.3")] == [True, False, None]
+    assert [found[uid]["kernel"] for uid in ("2.1", "2.2", "2.3")] == ["Br40d", "", ""]
 
 
 def test_any_other_description_is_not_passed_on(scans):

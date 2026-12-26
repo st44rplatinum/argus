@@ -9,6 +9,7 @@ mod service;
 mod space;
 mod store;
 mod timeline;
+mod visit;
 mod volume;
 
 use std::cell::RefCell;
@@ -71,8 +72,11 @@ struct Check {
 /// What is on screen now.
 struct View {
     scans: Vec<Scan>,
-    /// the open patient's scans, newest first: [0] is the current one
+    /// the open patient's scans, one for each visit, newest first: [0] is the
+    /// current one
     patient: Vec<Scan>,
+    /// all the series of each of those visits
+    series: Vec<Vec<Scan>>,
     compare: Option<usize>,
     current: Option<Volume>,
     /// the plan's dose for the current scan, if it has one
@@ -95,6 +99,9 @@ struct View {
     unplaced: Option<Unplaced>,
     /// numbers of the lesions not found on this scan, which have no size here
     lost: Vec<usize>,
+    /// how the lesions were saved before Argus moved them onto this scan, until
+    /// the doctor changes them here
+    before: Option<Box<store::Saved>>,
     check: Option<Check>,
     /// earlier scans as stored, for Check
     natives: HashMap<String, Volume>,
@@ -432,7 +439,7 @@ fn show(ui: &AppWindow, view: &View) {
     let rulers = view
         .rulers
         .iter()
-        .filter(|r| r.slice == view.slice)
+        .filter(|r| r.scan == view.patient[0].series_uid && r.slice == view.slice)
         .map(|r| RulerLine { x1: r.a[0], y1: r.a[1], x2: r.b[0], y2: r.b[1], label: format!("{:.1} mm", r.mm).into() })
         .collect();
     ui.set_rulers(model(rulers));
@@ -533,7 +540,7 @@ fn panel(ui: &AppWindow, view: &View) {
     let Some(track) = &view.track else {
         ui.set_hint(
             if let Some((lesions, scan)) = view.placing() {
-                format!("Finding the {} from {} on this scan. This takes 1-2 minutes.", plural(lesions.len(), "lesion"), pretty_date(&scan.study_date))
+                format!("Finding the {} {} on this scan. This takes 1-2 minutes.", plural(lesions.len(), "lesion"), came_from(scan, &view.patient[0]))
             } else if marked == 0 {
                 "Turn on Mark lesion, then click each lesion on the current scan.".to_string()
             } else {
@@ -722,6 +729,21 @@ fn spawn(send: &Sender<Loaded>, ui: &Weak<AppWindow>, work: impl FnOnce(&dyn Fn(
     });
 }
 
+/// the series of a visit to pick from, none when there is only one.
+fn series_items(visit: &[Scan], used: &Scan) -> Vec<SeriesItem> {
+    if visit.len() < 2 {
+        return vec![];
+    }
+    visit
+        .iter()
+        .map(|s| SeriesItem {
+            title: protocol::detail(s).into(),
+            detail: if s.kernel.is_empty() { format!("{} slices", s.slices) } else { format!("{} slices · {}", s.slices, s.kernel) }.into(),
+            used: s.series_uid == used.series_uid,
+        })
+        .collect()
+}
+
 /// The open patient's scans, with which one is current and which compared.
 fn show_scans(ui: &AppWindow, view: &View) {
     let items = view
@@ -733,6 +755,7 @@ fn show_scans(ui: &AppWindow, view: &View) {
             detail: format!("CT · {} slices", s.slices).into(),
             note: protocol::detail(s).into(),
             warn: protocol::differs(s, &view.patient[0]),
+            series: model(series_items(&view.series[i], s)),
             tag: if i == 0 {
                 "Current".into()
             } else if view.compare == Some(i) {
@@ -801,6 +824,7 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
     view.generation += 1;
     view.unplaced = None;
     view.lost.clear();
+    view.before = None;
     view.measured.clear();
     view.announce = None;
     view.marking = false;
@@ -813,48 +837,66 @@ fn reset_lesions(ui: &AppWindow, view: &mut View) {
 /// Keep the open patient's work for next time.
 fn persist(ui: &AppWindow, view: &View) {
     let Some(current) = view.patient.first() else { return };
-    // lesions not placed on this scan yet are only in the file
-    if view.unplaced.is_some() && view.lesions.is_empty() {
-        return;
-    }
-    let saved = store::Saved {
-        lesions: view.lesions.clone(),
-        rulers: view.rulers.clone(),
-        series: view.patient.iter().map(|s| s.series_uid.clone()).collect(),
-        track: view.track.clone(),
-        lost: view.lost.clone(),
+    let saved = if view.unplaced.is_some() && view.lesions.is_empty() {
+        // not placed on this scan yet, so they stay as they were
+        let Some(before) = &view.before else { return };
+        store::Saved { rulers: view.rulers.clone(), ..(**before).clone() }
+    } else {
+        store::Saved {
+            lesions: view.lesions.clone(),
+            rulers: view.rulers.clone(),
+            series: view.patient.iter().map(|s| s.series_uid.clone()).collect(),
+            track: view.track.clone(),
+            lost: view.lost.clone(),
+            before: view.before.clone(),
+        }
     };
     if let Err(e) = store::save(&current.patient_id, &saved) {
         ui.set_status(format!("Could not save this patient's lesions: {e}").into());
     }
 }
 
+/// where the lesions being looked for were marked.
+fn came_from(scan: &Scan, current: &Scan) -> String {
+    if scan.study_date == current.study_date {
+        "from the other series".into()
+    } else {
+        format!("from {}", pretty_date(&scan.study_date))
+    }
+}
+
 /// What was marked and measured last time. Lesions marked on another scan than
 /// the current one are left in `unplaced`: their points are not places on this one.
-fn restore(view: &mut View) -> Option<String> {
-    let saved = store::load(&view.patient.first()?.patient_id)?;
+fn restore(view: &mut View, saved: Option<store::Saved>) -> Option<String> {
+    let mut saved = saved?;
+    let current = view.patient.first()?.clone();
     let series: Vec<String> = view.patient.iter().map(|s| s.series_uid.clone()).collect();
+    // of every scan, each shown only on its own
+    view.rulers = std::mem::take(&mut saved.rulers);
     if saved.series.first() != series.first() {
         if saved.lesions.is_empty() {
             return None;
         }
         let what = plural(saved.lesions.len(), "lesion");
-        let scan = view.patient.iter().find(|s| saved.series.first() == Some(&s.series_uid)).cloned();
+        let scan = view.series.iter().flatten().find(|s| saved.series.first() == Some(&s.series_uid)).cloned();
         let text = match &scan {
-            Some(scan) => format!("Finding the {what} from {} on this scan…", pretty_date(&scan.study_date)),
+            Some(scan) => format!("Finding the {what} {} on this scan…", came_from(scan, &current)),
             None => format!("Can't show the {what} from last time: Argus doesn't have the scan from that visit. Mark again on this one."),
         };
-        view.unplaced = Some(Unplaced { lesions: saved.lesions, scan });
+        view.unplaced = Some(Unplaced { lesions: saved.lesions.clone(), scan });
+        saved.before = None;
+        view.before = Some(Box::new(saved));
         return Some(text);
     }
     view.lesions = saved.lesions;
     view.lost = saved.lost;
-    view.rulers = saved.rulers;
+    view.before = saved.before;
     let same = saved.series == series;
     if same {
         view.track = saved.track;
     }
-    let what = match (view.lesions.len(), view.rulers.len()) {
+    let rulers = view.rulers.iter().filter(|r| r.scan == current.series_uid).count();
+    let what = match (view.lesions.len(), rulers) {
         (0, 0) => return None,
         (l, 0) => plural(l, "lesion"),
         (0, r) => plural(r, "ruler"),
@@ -888,16 +930,21 @@ fn lost_text(lost: &[usize]) -> String {
     format!("{who} not found on this scan. Turn on Mark lesion and click where {it}, or delete what is gone.")
 }
 
-fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>) {
-    let mut scans: Vec<Scan> = view.scans.iter().filter(|s| s.patient_id == id).cloned().collect();
-    scans.sort_by(|a, b| b.study_date.cmp(&a.study_date));
+/// `pick` is a series of the newest visit to make the current scan. without
+/// it, it's the one used last time.
+fn open_patient(ui: &AppWindow, view: &mut View, id: &str, pick: Option<&str>, send: &Sender<Loaded>) {
+    let series = visit::visits(view.scans.iter().filter(|s| s.patient_id == id).cloned());
+    let saved = store::load(id).map(|saved| saved.picked(pick, &series[0]));
+    let last = saved.as_ref().map(|s| s.series.clone()).unwrap_or_default();
+    let scans = visit::choose(&series, &last, pick);
     let current = scans[0].clone();
 
     ui.set_patient_id(id.into());
-    ui.set_patient_detail(span(&scans).into());
+    ui.set_patient_detail(span(&series).into());
     ui.set_patient_open(true);
 
     view.patient = scans;
+    view.series = series;
     view.current = None;
     view.compare = None;
     view.prior = None;
@@ -905,7 +952,7 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     view.rulers.clear();
     view.invalidate_dose();
     reset_lesions(ui, view);
-    let restored = restore(view);
+    let restored = restore(view, saved);
     // before the comparison, so they come first in the queue
     place(view, send, &ui.as_weak());
     show_scans(ui, view);
@@ -939,10 +986,10 @@ fn open_patient(ui: &AppWindow, view: &mut View, id: &str, send: &Sender<Loaded>
     panel(ui, view);
 }
 
-/// "4 scans · 2024-01-01 to 2025-07-01"
-fn span(scans: &[Scan]) -> String {
-    let (newest, oldest) = (&scans[0].study_date, &scans[scans.len() - 1].study_date);
-    match scans.len() {
+/// "4 scans · 2024-01-01 to 2025-07-01", one for each visit
+fn span(visits: &[Vec<Scan>]) -> String {
+    let (newest, oldest) = (&visits[0][0].study_date, &visits[visits.len() - 1][0].study_date);
+    match visits.len() {
         1 => format!("1 scan · {}", pretty_date(newest)),
         n => format!("{n} scans · {} to {}", pretty_date(oldest), pretty_date(newest)),
     }
@@ -959,9 +1006,8 @@ fn show_patients(ui: &AppWindow, view: &View) {
     let items = patient_ids(view)
         .iter()
         .map(|id| {
-            let mut scans: Vec<Scan> = view.scans.iter().filter(|s| &s.patient_id == id).cloned().collect();
-            scans.sort_by(|a, b| b.study_date.cmp(&a.study_date));
-            RailItem { title: id.into(), detail: span(&scans).into(), tag: "".into(), note: "".into(), warn: false }
+            let visits = visit::visits(view.scans.iter().filter(|s| &s.patient_id == id).cloned());
+            RailItem { title: id.into(), detail: span(&visits).into(), tag: "".into(), note: "".into(), warn: false, series: model(vec![]) }
         })
         .collect();
     ui.set_patients(model(items));
@@ -983,6 +1029,7 @@ fn main() -> anyhow::Result<()> {
     let view = Rc::new(RefCell::new(View {
         scans: vec![],
         patient: vec![],
+        series: vec![],
         compare: None,
         current: None,
         prior: None,
@@ -997,6 +1044,7 @@ fn main() -> anyhow::Result<()> {
         generation: 0,
         unplaced: None,
         lost: vec![],
+        before: None,
         check: None,
         natives: HashMap::new(),
         measured: HashMap::new(),
@@ -1092,6 +1140,7 @@ fn main() -> anyhow::Result<()> {
         if let (Some(id), true) = (lost, marked.is_none_or(|id| view.lost.contains(&id))) {
             // it keeps its number
             view.lost.retain(|l| *l != id);
+            view.before = None;
             let Some(lesion) = view.lesions.iter_mut().find(|l| l.id == id) else { return };
             lesion.point = point;
             let lesion = lesion.clone();
@@ -1119,6 +1168,7 @@ fn main() -> anyhow::Result<()> {
         view.generation += 1;
         // whatever could not be placed is given up
         view.unplaced = None;
+        view.before = None;
         if view.check.is_some() {
             leave_check(&ui, &mut view);
         }
@@ -1152,6 +1202,7 @@ fn main() -> anyhow::Result<()> {
         let gone = view.lesions.remove(c);
         view.measured.remove(&gone.id);
         view.lost.retain(|id| *id != gone.id);
+        view.before = None;
         let mut emptied = false;
         if let Some(track) = view.track.as_mut() {
             track.lesions.retain(|l| l.id != gone.id);
@@ -1179,6 +1230,11 @@ fn main() -> anyhow::Result<()> {
         let c = c as usize;
         let Some(lesion) = view.lesions.get_mut(c) else { return };
         lesion.name = name.to_string();
+        let id = lesion.id;
+        // also where it was moved from, in case that series is picked again
+        if let Some(lesion) = view.before.as_mut().and_then(|b| b.lesions.iter_mut().find(|l| l.id == id)) {
+            lesion.name = name.to_string();
+        }
         // the card holds exactly what is typed, so the box never jumps
         let cards = ui.get_cards();
         if let Some(mut card) = cards.row_data(c) {
@@ -1208,8 +1264,8 @@ fn main() -> anyhow::Result<()> {
         // flipping doesn't change a length
         let [_, row_mm, column_mm] = current.geometry.spacing;
         let mm = (((x2 - x1) as f64 * column_mm).powi(2) + ((y2 - y1) as f64 * row_mm).powi(2)).sqrt();
-        let slice = view.slice;
-        view.rulers.push(Ruler { slice, a: [x1, y1], b: [x2, y2], mm });
+        let (scan, slice) = (view.patient[0].series_uid.clone(), view.slice);
+        view.rulers.push(Ruler { scan, slice, a: [x1, y1], b: [x2, y2], mm });
         ui.set_status(format!("{mm:.1} mm. Delete removes the last ruler on this slice.").into());
         persist(&ui, &view);
         show(&ui, &view);
@@ -1220,8 +1276,8 @@ fn main() -> anyhow::Result<()> {
     ui.on_delete_ruler(move || {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
-        let slice = view.slice;
-        let Some(last) = view.rulers.iter().rposition(|r| r.slice == slice) else { return };
+        let (scan, slice) = (view.patient.first().map(|s| s.series_uid.clone()), view.slice);
+        let Some(last) = view.rulers.iter().rposition(|r| Some(&r.scan) == scan.as_ref() && r.slice == slice) else { return };
         view.rulers.remove(last);
         ui.set_status("Ruler deleted.".into());
         persist(&ui, &view);
@@ -1403,7 +1459,7 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
         let Some(id) = patient_ids(&view).get(i as usize).cloned() else { return };
-        open_patient(&ui, &mut view, &id, &sender);
+        open_patient(&ui, &mut view, &id, None, &sender);
     });
 
     let weak = ui.as_weak();
@@ -1426,10 +1482,47 @@ fn main() -> anyhow::Result<()> {
 
     let weak = ui.as_weak();
     let state = view.clone();
+    let sender = send.clone();
+    ui.on_pick_series(move |i, s| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let i = i as usize;
+        let Some(scan) = view.series.get(i).and_then(|visit| visit.get(s as usize)).cloned() else { return };
+        if view.patient[i].series_uid == scan.series_uid {
+            return;
+        }
+        if i == 0 {
+            // everything is on the current scan, so this opens the patient anew
+            open_patient(&ui, &mut view, &scan.patient_id, Some(scan.series_uid.as_str()), &sender);
+            persist(&ui, &view);
+            return;
+        }
+        // the result was measured on the other series
+        let again = view.track.take().is_some() || view.tracking.is_some();
+        if view.tracking.take().is_some() {
+            view.generation += 1;
+        }
+        let text = format!(
+            "The scan of {} is now {}.{}",
+            pretty_date(&scan.study_date),
+            protocol::detail(&scan),
+            if again { " Track again to measure on it." } else { "" }
+        );
+        view.patient[i] = scan;
+        persist(&ui, &view);
+        start_compare(&ui, &mut view, i, &sender);
+        ui.set_status(text.into());
+        show(&ui, &view);
+        panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
     ui.on_back(move || {
         let ui = weak.unwrap();
         let mut view = state.borrow_mut();
         view.patient.clear();
+        view.series.clear();
         view.current = None;
         view.invalidate_dose();
         view.natives.clear();
@@ -1613,8 +1706,8 @@ fn main() -> anyhow::Result<()> {
                             ui.set_status(
                                 match (found, view.lost.is_empty()) {
                                     (0, _) => lost_text(&view.lost),
-                                    (_, true) => format!("Found {} from last time on this scan. Check each outline, then track.", plural(found, "lesion")),
-                                    (_, false) => format!("Found {} from last time. {}", plural(found, "lesion"), lost_text(&view.lost)),
+                                    (_, true) => format!("Found {} on this scan. Check each outline, then track.", plural(found, "lesion")),
+                                    (_, false) => format!("Found {}. {}", plural(found, "lesion"), lost_text(&view.lost)),
                                 }
                                 .into(),
                             );
@@ -1875,6 +1968,22 @@ mod tests {
         for (systematic, random) in [("", ""), ("1.5", ""), ("-1", "2"), ("1.5", "x"), ("nan", "1"), ("31", "1")] {
             assert_eq!(van_herk_text(systematic, random), "–");
         }
+    }
+
+    #[test]
+    fn a_patient_is_counted_in_visits() {
+        let scan = |date: &str, uid: &str| -> Scan {
+            serde_json::from_str(&format!(
+                r#"{{"patient_id": "P1", "study_date": "{date}", "study_uid": "1", "series_uid": "{uid}", "slices": 300}}"#
+            ))
+            .unwrap()
+        };
+        let visits = visit::visits([scan("20240101", "1"), scan("20250701", "2"), scan("20250701", "3")]);
+        assert_eq!(span(&visits), "2 scans · 2024-01-01 to 2025-07-01");
+        assert_eq!(span(&visits[1..]), "1 scan · 2024-01-01");
+        // only a visit with several series has something to pick
+        assert_eq!(series_items(&visits[0], &visits[0][1]).iter().map(|s| s.used).collect::<Vec<_>>(), [false, true]);
+        assert!(series_items(&visits[1], &visits[1][0]).is_empty());
     }
 
     #[test]

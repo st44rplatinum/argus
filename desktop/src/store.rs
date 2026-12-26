@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::service::Scan;
 use crate::timeline::Track;
 
 /// A marked lesion. The number stays when another lesion is deleted, so it
@@ -30,22 +31,25 @@ pub fn label(lesions: &[Lesion], id: usize) -> String {
     if name.is_empty() { format!("Lesion {id}") } else { format!("Lesion {id} ({name})") }
 }
 
-/// A distance on one slice of the current scan, in image pixels as shown.
+/// A distance on one slice of a scan, in image pixels as shown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ruler {
+    /// the series it is on
+    #[serde(default)]
+    pub scan: String,
     pub slice: usize,
     pub a: [f32; 2],
     pub b: [f32; 2],
     pub mm: f64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
     pub lesions: Vec<Lesion>,
     #[serde(default)]
     pub rulers: Vec<Ruler>,
     /// the patient's scans when this was saved, the current one first. Points
-    /// and rulers are on that one, the result holds for all of them.
+    /// are on that one, the result holds for all of them.
     #[serde(default)]
     pub series: Vec<String>,
     #[serde(default)]
@@ -53,6 +57,10 @@ pub struct Saved {
     /// numbers of the lesions Argus could not find when it moved them here
     #[serde(default)]
     pub lost: Vec<usize>,
+    /// the same before Argus moved the lesions here, while nothing was changed
+    /// since. its rulers are with the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Box<Saved>>,
 }
 
 fn folder() -> Option<PathBuf> {
@@ -75,7 +83,13 @@ pub fn save_in(folder: &Path, patient: &str, saved: &Saved) -> Result<()> {
 }
 
 pub fn load_in(folder: &Path, patient: &str) -> Option<Saved> {
-    serde_json::from_slice(&fs::read(file(folder, patient)).ok()?).ok()
+    let mut saved: Saved = serde_json::from_slice(&fs::read(file(folder, patient)).ok()?).ok()?;
+    // rulers used to be only on the current scan, and didn't say so
+    let current = saved.series.first().cloned().unwrap_or_default();
+    for ruler in saved.rulers.iter_mut().filter(|r| r.scan.is_empty()) {
+        ruler.scan = current.clone();
+    }
+    Some(saved)
 }
 
 pub fn save(patient: &str, saved: &Saved) -> Result<()> {
@@ -84,6 +98,26 @@ pub fn save(patient: &str, saved: &Saved) -> Result<()> {
 
 pub fn load(patient: &str) -> Option<Saved> {
     load_in(&folder()?, patient)
+}
+
+impl Saved {
+    /// what to go on from when another series of the newest visit is picked.
+    /// that is how it was before Argus moved the lesions, so looking at another
+    /// series and going back leaves them exactly where they were marked.
+    pub fn picked(mut self, pick: Option<&str>, newest: &[Scan]) -> Self {
+        let current = self.series.first().map(String::as_str);
+        let here = newest.iter().any(|s| Some(s.series_uid.as_str()) == current);
+        if pick.is_none() || pick == current || !here {
+            return self;
+        }
+        match self.before.take() {
+            Some(before) => {
+                let before = *before;
+                Saved { rulers: self.rulers, ..before }
+            }
+            None => self,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,16 +137,52 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("argus-store-{}", std::process::id()));
         let saved = Saved {
             lesions: vec![Lesion { id: 3, name: "ήπαρ, τμήμα 4".into(), point: [1.0, 2.0, 3.0] }],
-            rulers: vec![Ruler { slice: 4, a: [1.0, 2.0], b: [3.0, 4.0], mm: 5.5 }],
+            rulers: vec![Ruler { scan: "1.1".into(), slice: 4, a: [1.0, 2.0], b: [3.0, 4.0], mm: 5.5 }],
             series: vec!["1.2".into()],
             track: None,
             lost: vec![],
+            before: None,
         };
         save_in(&folder, "TL/s0012", &saved).unwrap();
         let back = load_in(&folder, "TL/s0012").unwrap();
         assert_eq!((back.lesions, back.rulers, back.series), (saved.lesions, saved.rulers, saved.series));
         assert!(load_in(&folder, "someone else").is_none());
         let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn older_rulers_are_on_the_current_scan_of_then() {
+        let folder = std::env::temp_dir().join(format!("argus-rulers-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let old = r#"{"lesions": [], "rulers": [{"slice": 4, "a": [1, 2], "b": [3, 4], "mm": 5.5}], "series": ["2.2", "2.1"]}"#;
+        fs::write(file(&folder, "P1"), old).unwrap();
+        assert_eq!(load_in(&folder, "P1").unwrap().rulers[0].scan, "2.2");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn another_series_starts_from_where_the_lesions_were_marked() {
+        let newest: Vec<Scan> = serde_json::from_str(
+            r#"[{"patient_id": "P1", "study_date": "2", "study_uid": "2", "series_uid": "portal", "slices": 300},
+                {"patient_id": "P1", "study_date": "2", "study_uid": "2", "series_uid": "arterial", "slices": 300}]"#,
+        )
+        .unwrap();
+        // marked on the portal one, then moved to the arterial one, and a ruler drawn there
+        let saved: Saved = serde_json::from_str(
+            r#"{"lesions": [{"id": 1, "point": [9, 9, 9]}], "series": ["arterial", "old"],
+                "rulers": [{"scan": "arterial", "slice": 4, "a": [1, 2], "b": [3, 4], "mm": 5.5}],
+                "before": {"lesions": [{"id": 1, "point": [1, 2, 3]}], "series": ["portal", "old"]}}"#,
+        )
+        .unwrap();
+        for pick in ["portal", "another"] {
+            let back = saved.clone().picked(Some(pick), &newest);
+            assert_eq!((back.lesions[0].point, back.series[0].as_str()), ([1.0, 2.0, 3.0], "portal"));
+            assert_eq!(back.rulers.len(), 1, "rulers are never lost");
+        }
+        // opened as it was, or with a newer visit: where they are now
+        for (pick, newest) in [(None, &newest[..]), (Some("arterial"), &newest[..]), (Some("newer"), &newest[..0])] {
+            assert_eq!(saved.clone().picked(pick, newest).lesions[0].point, [9.0; 3]);
+        }
     }
 
     #[test]

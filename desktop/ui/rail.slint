@@ -1,5 +1,13 @@
 import { Theme } from "theme.slint";
 
+// one series of a visit
+export struct SeriesItem {
+    title: string,
+    detail: string,
+    // the one shown and measured
+    used: bool,
+}
+
 export struct RailItem {
     title: string,
     detail: string,
@@ -8,6 +16,8 @@ export struct RailItem {
     note: string,
     // they don't match the current scan
     warn: bool,
+    // what to pick from, when the visit has several
+    series: [SeriesItem],
 }
 
 component Heading inherits Text {
@@ -60,6 +70,51 @@ component Row inherits Rectangle {
     }
 }
 
+/// opens the list of a visit's series.
+component SeriesToggle inherits Rectangle {
+    in property <int> count;
+    in property <bool> open;
+    callback clicked();
+
+    height: 22px;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        x: 8px;
+        text: root.open ? "\{root.count} series  ▲" : "\{root.count} series  ▼";
+        color: touch.has-hover ? Theme.text-primary : Theme.accent;
+        font-size: 11px;
+    }
+}
+
+component SeriesRow inherits Rectangle {
+    in property <SeriesItem> item;
+    callback clicked();
+
+    height: 40px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.surface-hover : transparent;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding: 4px;
+        padding-left: 16px;
+        Text {
+            text: root.item.title;
+            color: root.item.used ? Theme.accent : Theme.text-primary;
+            font-size: 11px;
+            overflow: elide;
+        }
+        Text { text: root.item.detail; color: Theme.text-secondary; font-size: 11px; overflow: elide; }
+    }
+}
+
 /// Patients, or one patient's scans.
 export component Rail inherits Rectangle {
     in property <bool> patient-open;
@@ -73,6 +128,11 @@ export component Rail inherits Rectangle {
     callback import-scans();
     callback back();
     callback pick-scan(int);
+    // which visit, and which of its series
+    callback pick-series(int, int);
+
+    // the visit whose series are listed, -1 for none
+    property <int> series-open: -1;
 
     background: Theme.surface;
 
@@ -105,7 +165,10 @@ export component Rail inherits Rectangle {
                 spacing: 2px;
                 for patient[i] in root.patients: Row {
                     item: patient;
-                    clicked => { root.open-patient(i); }
+                    clicked => {
+                        root.series-open = -1;
+                        root.open-patient(i);
+                    }
                 }
             }
 
@@ -130,10 +193,26 @@ export component Rail inherits Rectangle {
             if root.patient-open: Heading { text: "SCANS"; height: 24px; }
             if root.patient-open: VerticalLayout {
                 spacing: 2px;
-                for scan[i] in root.scans: Row {
-                    item: scan;
-                    selected: i == 0 || i == root.compare;
-                    clicked => { root.pick-scan(i); }
+                for scan[i] in root.scans: VerticalLayout {
+                    Row {
+                        item: scan;
+                        selected: i == 0 || i == root.compare;
+                        clicked => { root.pick-scan(i); }
+                    }
+                    if scan.series.length > 0: SeriesToggle {
+                        count: scan.series.length;
+                        open: root.series-open == i;
+                        clicked => { root.series-open = root.series-open == i ? -1 : i; }
+                    }
+                    if root.series-open == i: VerticalLayout {
+                        for one[s] in scan.series: SeriesRow {
+                            item: one;
+                            clicked => {
+                                root.series-open = -1;
+                                root.pick-series(i, s);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -5,7 +5,7 @@ import { Viewport, Marker, RulerLine, LegendItem } from "viewport.slint";
 import { Rail, RailItem } from "rail.slint";
 import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
-export { RailItem } from "rail.slint";
+export { RailItem, SeriesItem } from "rail.slint";
 export { Marker, RulerLine, LegendItem } from "viewport.slint";
 export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
@@ -135,6 +135,7 @@ export component AppWindow inherits Window {
     callback import-scans();
     callback back();
     callback pick-scan(int);
+    callback pick-series(int, int);
     callback loaded();
     // which viewport: 0 current, 1 prior
     callback scroll(int, int);
@@ -213,6 +214,7 @@ export component AppWindow inherits Window {
                 import-scans => { root.import-scans(); }
                 back => { root.back(); }
                 pick-scan(i) => { root.pick-scan(i); }
+                pick-series(i, s) => { root.pick-series(i, s); }
             }
 
             VerticalLayout {
