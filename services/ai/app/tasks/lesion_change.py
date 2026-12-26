@@ -119,7 +119,7 @@ def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
     for radius_mm in WIDE_MM:
         roi, lower = _box(image, index, radius_mm, smooth_mm)
         values = sitk.GetArrayFromImage(roi)
-        band = max(5.0, 2.5 * _noise(values, spacing[0]))
+        band = max(5.0, 2.5 * _noise(sitk.GetArrayFromImage(_box(image, seed, 20.0, smooth_mm)[0]), spacing[0]))
         from_seed = [(np.arange(n) - at) * step for n, at, step in zip(values.shape, (seed - lower)[::-1], spacing[::-1])]
         near = sum(d**2 for d in np.meshgrid(*from_seed, indexing="ij", sparse=True)) <= SNAP_MM**2
         inside = float(np.median(values[near]))
