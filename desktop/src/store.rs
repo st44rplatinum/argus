@@ -14,8 +14,20 @@ use crate::timeline::Track;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lesion {
     pub id: usize,
+    /// where it is, as the doctor typed it: "liver, segment 4"
+    #[serde(default)]
+    pub name: String,
     /// mm in the current scan
     pub point: [f64; 3],
+}
+
+/// "Lesion 3 (liver, segment 4)", or "Lesion 3" while it has no name. The
+/// number stays, because it is what the images show, and two lesions can sit
+/// in the same segment.
+pub fn label(lesions: &[Lesion], id: usize) -> String {
+    let name = lesions.iter().find(|l| l.id == id).map_or("", |l| l.name.as_str());
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() { format!("Lesion {id}") } else { format!("Lesion {id} ({name})") }
 }
 
 /// A distance on one slice of the current scan, in image pixels as shown.
@@ -90,7 +102,7 @@ mod tests {
     fn a_patient_comes_back_as_saved() {
         let folder = std::env::temp_dir().join(format!("argus-store-{}", std::process::id()));
         let saved = Saved {
-            lesions: vec![Lesion { id: 3, point: [1.0, 2.0, 3.0] }],
+            lesions: vec![Lesion { id: 3, name: "ήπαρ, τμήμα 4".into(), point: [1.0, 2.0, 3.0] }],
             rulers: vec![Ruler { slice: 4, a: [1.0, 2.0], b: [3.0, 4.0], mm: 5.5 }],
             series: vec!["1.2".into()],
             track: None,
@@ -101,5 +113,20 @@ mod tests {
         assert_eq!((back.lesions, back.rulers, back.series), (saved.lesions, saved.rulers, saved.series));
         assert!(load_in(&folder, "someone else").is_none());
         let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn lesions_saved_before_names_still_open() {
+        let saved: Saved = serde_json::from_str(r#"{"lesions": [{"id": 2, "point": [1.0, 2.0, 3.0]}]}"#).unwrap();
+        assert_eq!(label(&saved.lesions, 2), "Lesion 2");
+    }
+
+    #[test]
+    fn a_name_goes_with_the_number() {
+        let named = |id, name: &str| Lesion { id, name: name.into(), point: [0.0; 3] };
+        let lesions = [named(1, " liver,  segment 4 "), named(3, "   ")];
+        assert_eq!(label(&lesions, 1), "Lesion 1 (liver, segment 4)");
+        assert_eq!(label(&lesions, 3), "Lesion 3");
+        assert_eq!(label(&lesions, 7), "Lesion 7");
     }
 }

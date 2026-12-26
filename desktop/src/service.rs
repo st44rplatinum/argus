@@ -23,6 +23,12 @@ pub struct Scan {
     pub study_uid: String,
     pub series_uid: String,
     pub slices: usize,
+    /// None when the scan doesn't say
+    #[serde(default)]
+    pub thickness_mm: Option<f64>,
+    /// contrast phase, empty when not known
+    #[serde(default)]
+    pub phase: String,
 }
 
 #[derive(Debug, Deserialize)]

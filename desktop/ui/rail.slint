@@ -4,6 +4,10 @@ export struct RailItem {
     title: string,
     detail: string,
     tag: string,
+    // slice thickness and contrast phase
+    note: string,
+    // they don't match the current scan
+    warn: bool,
 }
 
 component Heading inherits Text {
@@ -18,7 +22,7 @@ component Row inherits Rectangle {
     in property <bool> selected;
     callback clicked();
 
-    height: 48px;
+    height: root.item.note != "" ? 66px : 48px;
     border-radius: 4px;
     background: root.selected ? Theme.selected : touch.has-hover ? Theme.surface-hover : transparent;
 
@@ -32,6 +36,12 @@ component Row inherits Rectangle {
         padding: 8px;
         Text { text: root.item.title; color: Theme.text-primary; font-weight: 600; }
         Text { text: root.item.detail; color: Theme.text-secondary; font-size: 11px; }
+        if root.item.note != "": Text {
+            text: root.item.note;
+            color: root.item.warn ? Theme.warning : Theme.text-secondary;
+            font-size: 11px;
+            overflow: elide;
+        }
     }
 
     if root.item.tag != "": Rectangle {

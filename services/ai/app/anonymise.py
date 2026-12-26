@@ -19,6 +19,8 @@ from pathlib import Path
 
 from pydicom.dataset import Dataset, FileMetaDataset
 
+from .phase import contrast_phase
+
 CT_IMAGE = "1.2.840.10008.5.1.4.1.1.2"
 
 # the image, where it lies in the patient, and how to read it as HU
@@ -143,6 +145,10 @@ def anonymise(source: Dataset, pseudonym: str, shift_days: int, links: Links) ->
     out.PatientID = pseudonym
     for keyword in EMPTY:
         setattr(out, keyword, "")
+    # the description itself can hold a name, so only the phase read from it is kept
+    phase = contrast_phase(source)
+    if phase:
+        out.SeriesDescription = phase
     out.PatientIdentityRemoved = "YES"
     out.DeidentificationMethod = "Argus: image and geometry kept, dates shifted, new UIDs"
     out.LongitudinalTemporalInformationModified = "MODIFIED"

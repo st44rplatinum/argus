@@ -38,6 +38,8 @@ def ct_slice(z, *, patient_id=PATIENT_ID, study_date="20240110", study=None, ser
     ds.InstitutionName = "General Hospital"
     ds.ReferringPhysicianName = "Dr Smith"
     ds.StudyDescription = "CT abdomen Papadopoulos liver mets?"
+    ds.SeriesDescription = "Papadopoulos ABD PORTAL VENOUS 2.0"
+    ds.ContrastBolusAgent = "Papadopoulos 100 ml"
     ds.StudyDate = study_date
     ds.SeriesDate = study_date
     ds.StudyTime = "101500"
@@ -111,6 +113,7 @@ def test_nothing_that_names_the_patient_is_kept(tmp_path):
         assert secret.encode() not in written, secret
     assert out.PatientID == out.PatientName == pseudonym
     assert out.PatientIdentityRemoved == "YES"
+    assert out.SeriesDescription == "portal venous", "only the phase, never the text around it"
     assert all(t.group % 2 == 0 for t in out.keys()), "a private tag was kept"
 
 

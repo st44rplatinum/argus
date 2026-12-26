@@ -3,11 +3,11 @@ import { Theme } from "theme.slint";
 import { TitleBar } from "title-bar.slint";
 import { Viewport, Marker, RulerLine, LegendItem } from "viewport.slint";
 import { Rail, RailItem } from "rail.slint";
-import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
+import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
 export { RailItem } from "rail.slint";
 export { Marker, RulerLine, LegendItem } from "viewport.slint";
-export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
+export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
 component Button inherits Rectangle {
     in property <string> text;
@@ -93,6 +93,7 @@ export component AppWindow inherits Window {
     in property <[SumRow]> sums;
     in property <string> sum-title;
     in property <[string]> later;
+    in property <[ScanNote]> scan-notes;
 
     in property <string> status;
     in property <bool> can-copy;
@@ -145,6 +146,7 @@ export component AppWindow inherits Window {
     callback check(int, int);
     callback copy-summary();
     callback delete-lesion(int);
+    callback rename-lesion(int, string);
     callback toggle-measuring();
     callback measured(float, float, float, float);
     callback delete-ruler();
@@ -320,6 +322,7 @@ export component AppWindow inherits Window {
                 sums: root.sums;
                 sum-title: root.sum-title;
                 later: root.later;
+                scan-notes: root.scan-notes;
                 can-edit: root.can-edit;
                 margins: root.margins;
                 margins-label: root.margins-label;
@@ -338,6 +341,8 @@ export component AppWindow inherits Window {
                 van-herk(systematic, random) => { root.van-herk(systematic, random) }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
+                rename(c, name) => { root.rename-lesion(c, name); }
+                name-done => { keys.focus(); }
                 clear => { root.clear-lesions(); }
             }
         }

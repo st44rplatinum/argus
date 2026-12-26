@@ -29,6 +29,8 @@ export struct LesionRow {
 
 export struct LesionCard {
     title: string,
+    // where it is, typed by the doctor
+    name: string,
     colour: color,
     latest: string,
     change: string,
@@ -40,6 +42,12 @@ export struct SumRow {
     date: string,
     text: string,
     change: string,
+}
+
+export struct ScanNote {
+    text: string,
+    // the scans differ, not just unknown
+    warn: bool,
 }
 
 component Heading inherits Text {
@@ -154,6 +162,41 @@ component SdCell inherits Rectangle {
     }
 }
 
+/// Where a lesion is, in the doctor's words.
+component NameCell inherits Rectangle {
+    in property <string> value;
+    callback edited(string);
+    // Enter: give the keyboard back to the image
+    callback done();
+
+    height: 24px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.background;
+
+    // typing breaks `text: root.value`, so put it back when the value changes
+    changed value => { input.text = root.value; }
+
+    if input.text == "": Small {
+        x: 8px;
+        text: "Name, e.g. liver, segment 4";
+        color: Theme.text-secondary;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.value;
+        single-line: true;
+        vertical-alignment: center;
+        color: Theme.text-primary;
+        font-size: 12px;
+        edited => { root.edited(self.text); }
+        accepted => { root.done(); }
+    }
+}
+
 component SdRow inherits HorizontalLayout {
     in property <string> name;
     in property <[string]> values;
@@ -192,6 +235,8 @@ export component LesionPanel inherits Rectangle {
     in property <[SumRow]> sums;
     in property <string> sum-title;
     in property <[string]> later;
+    // which scans don't match the current one
+    in property <[ScanNote]> scan-notes;
     // not while tracking runs
     in property <bool> can-edit: true;
     in property <bool> margins;
@@ -210,6 +255,8 @@ export component LesionPanel inherits Rectangle {
     callback check(int, int);
     callback toggle-margins();
     callback delete(int);
+    callback rename(int, string);
+    callback name-done();
     callback clear();
     callback margins-edited(int, int);
     callback margin-edited(int, int, int);
@@ -234,6 +281,13 @@ export component LesionPanel inherits Rectangle {
                     font-size: 11px;
                     clear-touch := TouchArea { clicked => { root.clear(); } }
                 }
+            }
+
+            for note in root.scan-notes: Text {
+                text: note.text;
+                color: note.warn ? Theme.warning : Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
             }
 
             if root.cards.length > 0: Check {
@@ -446,6 +500,16 @@ export component LesionPanel inherits Rectangle {
                             color: delete-touch.has-hover ? #f87171 : Theme.text-secondary;
                             visible: root.can-edit;
                         }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-bottom: 2px;
+                    NameCell {
+                        value: card.name;
+                        edited(text) => { root.rename(c, text); }
+                        done => { root.name-done(); }
                     }
                 }
 

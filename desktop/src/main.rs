@@ -4,6 +4,7 @@ mod dose;
 mod folder;
 mod import;
 mod launch;
+mod protocol;
 mod service;
 mod space;
 mod store;
@@ -496,8 +497,23 @@ fn change_text(from: &Measurement, to: &Measurement) -> String {
     if within(from, to) { format!("≈{text}") } else { text }
 }
 
+/// Show the cards, in place when there are as many as before: new ones would
+/// take the keyboard from a name being typed.
+fn show_cards(ui: &AppWindow, cards: Vec<LesionCard>) {
+    let shown = ui.get_cards();
+    if shown.row_count() != cards.len() {
+        ui.set_cards(model(cards));
+        return;
+    }
+    for (i, card) in cards.into_iter().enumerate() {
+        shown.set_row_data(i, card);
+    }
+}
+
 /// The right-hand panel and the Track button.
 fn panel(ui: &AppWindow, view: &View) {
+    let notes = protocol::notes(&view.patient);
+    ui.set_scan_notes(model(notes.into_iter().map(|n| ScanNote { text: n.text.into(), warn: n.warn }).collect()));
     let marked = view.lesions.len();
     let priors = view.patient.len().saturating_sub(1);
     ui.set_lesion_count(marked as i32);
@@ -530,6 +546,7 @@ fn panel(ui: &AppWindow, view: &View) {
             .iter()
             .map(|l| LesionCard {
                 title: format!("Lesion {}", l.id).into(),
+                name: l.name.as_str().into(),
                 colour: ui_colour(colour(l.id)),
                 latest: match view.measured.get(&l.id) {
                     Some(Ok(m)) => format!("{} × {:.1} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref()), m.short_axis_mm),
@@ -543,7 +560,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 rows: model(vec![]),
             })
             .collect();
-        ui.set_cards(model(cards));
+        show_cards(ui, cards);
         ui.set_lines(model(vec![]));
         ui.set_dots(model(vec![]));
         ui.set_labels(model(vec![]));
@@ -630,6 +647,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 .collect();
             LesionCard {
                 title: format!("Lesion {}", lesion.id).into(),
+                name: view.lesions.iter().find(|l| l.id == lesion.id).map_or("", |l| l.name.as_str()).into(),
                 colour: ui_colour(colour(lesion.id)),
                 latest: last
                     .map(|m| format!("{} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref())))
@@ -644,7 +662,7 @@ fn panel(ui: &AppWindow, view: &View) {
             }
         })
         .collect();
-    ui.set_cards(model(cards));
+    show_cards(ui, cards);
 
     let sums = timeline::sums(track);
     let base = sums.rows.iter().find(|r| Some(&r.date) == sums.baseline.as_ref()).and_then(|r| r.mm);
@@ -669,7 +687,7 @@ fn panel(ui: &AppWindow, view: &View) {
     let later = sums
         .later
         .iter()
-        .map(|(id, date)| format!("Lesion {id} is not in the sum: first seen {}.", pretty_date(date)).into())
+        .map(|(id, date)| format!("{} is not in the sum: first seen {}.", store::label(&view.lesions, *id), pretty_date(date)).into())
         .collect();
     ui.set_later(model(later));
 }
@@ -713,6 +731,8 @@ fn show_scans(ui: &AppWindow, view: &View) {
         .map(|(i, s)| RailItem {
             title: pretty_date(&s.study_date).into(),
             detail: format!("CT · {} slices", s.slices).into(),
+            note: protocol::detail(s).into(),
+            warn: protocol::differs(s, &view.patient[0]),
             tag: if i == 0 {
                 "Current".into()
             } else if view.compare == Some(i) {
@@ -941,7 +961,7 @@ fn show_patients(ui: &AppWindow, view: &View) {
         .map(|id| {
             let mut scans: Vec<Scan> = view.scans.iter().filter(|s| &s.patient_id == id).cloned().collect();
             scans.sort_by(|a, b| b.study_date.cmp(&a.study_date));
-            RailItem { title: id.into(), detail: span(&scans).into(), tag: "".into() }
+            RailItem { title: id.into(), detail: span(&scans).into(), tag: "".into(), note: "".into(), warn: false }
         })
         .collect();
     ui.set_patients(model(items));
@@ -1088,10 +1108,11 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         let id = view.lesions.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-        view.lesions.push(Lesion { id, point });
+        let lesion = Lesion { id, name: String::new(), point };
+        view.lesions.push(lesion.clone());
         view.measured.remove(&id);
         view.announce = Some(id);
-        measure(&view, vec![Lesion { id, point }], &sender, &ui.as_weak());
+        measure(&view, vec![lesion], &sender, &ui.as_weak());
         // a new lesion makes any result, finished or running, out of date
         view.track = None;
         view.tracking = None;
@@ -1148,6 +1169,23 @@ fn main() -> anyhow::Result<()> {
         persist(&ui, &view);
         show(&ui, &view);
         panel(&ui, &view);
+    });
+
+    let weak = ui.as_weak();
+    let state = view.clone();
+    ui.on_rename_lesion(move |c, name| {
+        let ui = weak.unwrap();
+        let mut view = state.borrow_mut();
+        let c = c as usize;
+        let Some(lesion) = view.lesions.get_mut(c) else { return };
+        lesion.name = name.to_string();
+        // the card holds exactly what is typed, so the box never jumps
+        let cards = ui.get_cards();
+        if let Some(mut card) = cards.row_data(c) {
+            card.name = name;
+            cards.set_row_data(c, card);
+        }
+        persist(&ui, &view);
     });
 
     let weak = ui.as_weak();
@@ -1316,12 +1354,13 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let (c, r) = (c as usize, r as usize);
+        let label = view.track.as_ref().map(|t| store::label(&view.lesions, t.lesions[c].id)).unwrap_or_default();
         let what = match (&m.outline, m.seen) {
             (_, false) => format!("not seen. {}", m.reason),
             (Some(_), true) => "the outline is what was measured, the white line its long axis.".into(),
             (None, true) => "measured around the ring.".into(),
         };
-        ui.set_status(format!("Lesion {} on {}: {what}", c + 1, pretty_date(&m.date)).into());
+        ui.set_status(format!("{label} on {}: {what}", pretty_date(&m.date)).into());
 
         // the current scan: just go to the slice
         if m.date == view.patient[0].study_date {
@@ -1339,7 +1378,7 @@ fn main() -> anyhow::Result<()> {
         let slice = view.natives.get(&scan.series_uid).and_then(|v| slice_of(&m, v));
         view.check = Some(Check { lesion: c, row: r, series_uid: scan.series_uid.clone(), slice });
         ui.set_comparing(true);
-        ui.set_prior_title(format!("Lesion {} as measured", c + 1).into());
+        ui.set_prior_title(format!("{label} as measured").into());
         ui.set_prior_date(pretty_date(&m.date).into());
         ui.set_prior_note("Its own scan, not aligned".into());
         if slice.is_some() {
@@ -1673,7 +1712,8 @@ fn main() -> anyhow::Result<()> {
         let ui = weak.unwrap();
         let view = state.borrow();
         let (Some(track), Some(current)) = (&view.track, view.patient.first()) else { return };
-        let text = summary(track, &current.patient_id, &current.study_date);
+        let notes: Vec<String> = protocol::notes(&view.patient).into_iter().map(|n| n.text).collect();
+        let text = summary(track, &current.patient_id, &current.study_date, &|id| store::label(&view.lesions, id), &notes);
         let status = match copy(&text) {
             Ok(()) => "Summary copied. Paste it into the report and check each number against its outline.".to_string(),
             Err(e) => format!("Could not copy the summary: {e}"),
@@ -1789,7 +1829,7 @@ mod tests {
         let square = (0..=10).flat_map(|i| [[0, i], [10, i], [i, 0], [i, 10]]).collect();
         let contours = vec![Contour { ring: "GTV".into(), slice: 2, edge: gtv }, Contour { ring: "CTV".into(), slice: 2, edge: square }];
         let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours, spread: None, margins_mm: [[10.0; 6], [0.0; 6]] };
-        let lesions = [Lesion { id: 1, point: [0.0; 3] }];
+        let lesions = [Lesion { id: 1, name: String::new(), point: [0.0; 3] }];
         let measured = HashMap::from([(1, Ok(m))]);
         let far = [50.0; 3];
         assert_eq!(marked_at(&lesions, &measured, far, [2, 5, 5]), Some(1));

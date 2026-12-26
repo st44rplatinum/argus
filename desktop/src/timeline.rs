@@ -120,8 +120,9 @@ fn size(m: &Measurement) -> String {
 }
 
 /// Plain text for the report. Facts only: whether that is a response or
-/// progression is the radiologist's call.
-pub fn summary(track: &Track, patient: &str, now: &str) -> String {
+/// progression is the radiologist's call. `label` says what to call each
+/// lesion, and `notes` what else to know before comparing the sizes.
+pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) -> String, notes: &[String]) -> String {
     let date = |d: &str| crate::pretty_date(d);
     let earlier: Vec<String> = track.dates.iter().filter(|d| *d != now).map(|d| date(d)).collect();
     let mut lines = vec![if earlier.is_empty() {
@@ -134,19 +135,19 @@ pub fn summary(track: &Track, patient: &str, now: &str) -> String {
     let in_sum = |l: &Tracked| s.baseline.as_deref().is_some_and(|b| l.at(b).is_some());
     for lesion in &track.lesions {
         let first = lesion.first_seen();
+        let name = label(lesion.id);
         let mut line = match (lesion.at(now), first) {
-            (Some(m), Some(f)) if f.date == now && earlier.is_empty() => format!("Lesion {}: {}.", lesion.id, size(m)),
-            (Some(m), Some(f)) if f.date == now => format!("Lesion {}: {}, not seen on earlier scans.", lesion.id, size(m)),
+            (Some(m), Some(f)) if f.date == now && earlier.is_empty() => format!("{name}: {}.", size(m)),
+            (Some(m), Some(f)) if f.date == now => format!("{name}: {}, not seen on earlier scans.", size(m)),
             (Some(m), Some(f)) => format!(
-                "Lesion {}: {}, was {} on {} ({}).",
-                lesion.id,
+                "{name}: {}, was {} on {} ({}).",
                 size(m),
                 size(f),
                 date(&f.date),
                 change(tenth(f.long_axis_mm), tenth(m.long_axis_mm))
             ),
-            (None, Some(f)) => format!("Lesion {}: not seen on this scan, {} on {}.", lesion.id, size(f), date(&f.date)),
-            (_, None) => format!("Lesion {}: not seen on any scan.", lesion.id),
+            (None, Some(f)) => format!("{name}: not seen on this scan, {} on {}.", size(f), date(&f.date)),
+            (_, None) => format!("{name}: not seen on any scan."),
         };
         if first.is_some_and(|f| f.date != now) && !in_sum(lesion) {
             line.push_str(" Not in the sum: first seen after the baseline.");
@@ -174,6 +175,7 @@ pub fn summary(track: &Track, patient: &str, now: &str) -> String {
         });
     }
 
+    lines.extend(notes.iter().cloned());
     lines.push("Measured by Argus, research software, not for diagnosis. Check each outline before using these numbers.".into());
     lines.join("\n")
 }
@@ -213,6 +215,21 @@ mod tests {
                 Tracked { id: 3, measurements: vec![missing("1"), seen("2", 5.0), seen("3", 9.0)] },
             ],
         }
+    }
+
+    /// Without names or notes.
+    fn summary(track: &Track, patient: &str, now: &str) -> String {
+        super::summary(track, patient, now, &|id| format!("Lesion {id}"), &[])
+    }
+
+    #[test]
+    fn summary_uses_names_and_ends_with_the_notes() {
+        let label = |id: usize| if id == 1 { "Lesion 1 (liver, segment 4)".to_string() } else { format!("Lesion {id}") };
+        let text = super::summary(&track(), "P1", "3", &label, &["Slice thickness differs.".into()]);
+        assert!(text.contains("\nLesion 1 (liver, segment 4): 20.0 × 0.0 mm, was 10.0 × 0.0 mm on 1 (+100%)."));
+        assert!(text.contains("\nLesion 2: 4.0 × 0.0 mm"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[lines.len() - 2], "Slice thickness differs.");
     }
 
     #[test]

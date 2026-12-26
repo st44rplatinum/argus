@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 
@@ -30,6 +31,7 @@ from .config import (
 from .dicom_seg import build_segmentation, store_segmentation
 from .dicomweb import Volume, client_for, load_series
 from .dose import DoseError, NoDose, load_dose
+from .phase import PHASES
 from .segment import calculate_bounding_box, threshold_segment
 
 
@@ -72,6 +74,26 @@ def client() -> DICOMwebClient:
 @lru_cache(maxsize=4)
 def cached_load_series(study_uid: str, series_uid: str) -> Volume:
     return load_series(client(), study_uid, series_uid)
+
+
+@lru_cache(maxsize=None)
+def slice_thickness(study_uid: str, series_uid: str) -> float | None:
+    """mm, from one slice: it isn't in what a series search returns."""
+    found = client().search_for_instances(study_uid, series_uid, limit=1)
+    if not found:
+        return None
+    sop_uid = found[0]["00080018"]["Value"][0]
+    metadata = client().retrieve_instance_metadata(study_uid, series_uid, sop_uid)
+    value = metadata.get("00180050", {}).get("Value") or [None]
+    return float(value[0]) if value[0] else None
+
+
+def thickness_or_none(scan: dict) -> float | None:
+    try:
+        return slice_thickness(scan["study_uid"], scan["series_uid"])
+    except Exception:
+        # shown as unknown; a missing detail must not hide the scan
+        return None
 
 
 class SegmentRequest(BaseModel):
@@ -150,8 +172,14 @@ def scans():
                 "study_uid": str(study_uid),
                 "series_uid": str(series_uid),
                 "slices": int(getattr(dataset, "NumberOfSeriesRelatedInstances", 0) or 0),
+                # import writes the phase here; any other description isn't passed on
+                "phase": description if description in PHASES else "",
             }
         )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for scan, mm in zip(result, pool.map(thickness_or_none, result)):
+            scan["thickness_mm"] = mm
 
     # Stable sorts: newest first inside each patient, patients together.
     result.sort(key=lambda scan: scan["study_date"], reverse=True)
