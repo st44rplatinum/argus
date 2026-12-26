@@ -43,6 +43,38 @@ def test_a_seed_near_the_edge_still_measures_the_whole_lesion():
     assert measured["volume_mm3"] == pytest.approx(truth, rel=0.08)
 
 
+def test_the_average_hu_leaves_out_the_blurred_rim():
+    from app.tasks.track import _measure, _row
+
+    # with the rim it would read about -6
+    row = _row("20240101", _measure(liver_with_lesion(1.0)[0], (20.0, 20.0, 20.0)))
+    assert row["mean_hu"] == pytest.approx(-10, abs=1)
+    json.dumps(row)
+
+
+def test_a_small_lesion_still_has_an_average_hu():
+    # 6 mm across, so the outer 2 mm are nearly all of it
+    z, y, x = np.indices((40, 40, 40))
+    small = (z - 20) ** 2 + (y - 20) ** 2 + (x - 20) ** 2 <= 9
+    image = sitk.GetImageFromArray(np.where(small, -10.0, 30.0).astype(np.float32))
+    assert measure_lesion(image, (20.0, 20.0, 20.0))["mean_hu"] == pytest.approx(-10, abs=1)
+
+
+def test_the_average_hu_leaves_out_half_filled_end_slices():
+    # 5 mm slices: the lesion ends inside the first and the last one it is on
+    y, x = np.indices((60, 60))
+    disc = (y - 30) ** 2 + (x - 30) ** 2 <= 100
+    array = np.full((13, 60, 60), 30.0, np.float32)
+    array[4:9, disc] = -10.0
+    array[[4, 8]] = np.where(disc, 5.0, 30.0)
+    image = sitk.GetImageFromArray(array)
+    image.SetSpacing((1.0, 1.0, 5.0))
+    measured = measure_lesion(image, (30.0, 30.0, 30.0))
+    # all five slices are in its size
+    assert measured["volume_mm3"] == pytest.approx(disc.sum() * 25, rel=0.2)
+    assert measured["mean_hu"] == pytest.approx(-10, abs=0.5)
+
+
 def scene():
     """Liver at 30 HU with a dark lesion (-10), a bright one (70) and a block of fat (-100)."""
     z, y, x = np.indices((40, 80, 80))

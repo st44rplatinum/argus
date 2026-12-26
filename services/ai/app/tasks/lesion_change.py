@@ -7,6 +7,7 @@ SNAP_MM = 4.0
 SMOOTH_MM = 1.0
 EDGES = (0.4, 0.6)
 NUDGE_MM = 2.0
+RIM_MM = 2.0
 
 
 def _snap(roi, seed, direction=0.0):
@@ -160,7 +161,8 @@ def _wide(image, index, seed, noise, like, around_hu, edge):
     return None if mask is None else (mask, lower, contrast, around)
 
 
-def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5, around_hu=None):
+def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5, around_hu=None,
+                   mean_hu=True):
     """Grow a lesion from a point, within a box around it so it cannot leak far.
     One too big for that box is measured by _wide.
 
@@ -174,7 +176,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
 
     `edge` is where between the surroundings (0) and the lesion (1) its edge
     is drawn. With `margins_mm`, even empty, also its outline on every slice, and
-    the CTV and PTV around it (see _contours).
+    the CTV and PTV around it (see _contours). Without `mean_hu` its average
+    HU is left out, for when only the size matters.
     """
     import numpy as np
     import SimpleITK as sitk
@@ -244,6 +247,8 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
         "diameter_mm": axes["long_mm"],
         "outline": _outline(mask, axes, lower),
     }
+    if mean_hu:
+        result["mean_hu"] = _mean_hu(image, mask, lower)
     if margins_mm is not None:
         result["contours"] = _contours(mask, lower, spacing, size, margins_mm, image.GetDirection())
     return result
@@ -265,10 +270,31 @@ def spread(image, point, long_axis_mm, like=None, around_hu=None):
     values = [float(long_axis_mm)]
     for kwargs in tries:
         try:
-            values.append(float(measure_lesion(image, like=like, around_hu=around_hu, **kwargs)["long_axis_mm"]))
+            again = measure_lesion(image, like=like, around_hu=around_hu, mean_hu=False, **kwargs)
+            values.append(float(again["long_axis_mm"]))
         except ValueError:
             pass
     return {"low_mm": min(values), "high_mm": max(values), "tries": len(tries) + 1, "measured": len(values)}
+
+
+def _mean_hu(image, mask, lower):
+    """the lesion's average HU, from the scan's own values, not the smoothed ones.
+
+    its rim is left out, because it is blurred together with what is around it:
+    the outer 2 mm, or one voxel where that is more. a small lesion is nearly
+    all rim, so there it is the deeper half that counts.
+    """
+    import numpy as np
+    import SimpleITK as sitk
+    from scipy import ndimage
+
+    size = [int(n) for n in mask.shape[::-1]]
+    values = sitk.GetArrayFromImage(sitk.RegionOfInterest(image, size, [int(v) for v in lower]))
+    step = np.asarray(image.GetSpacing())[::-1]
+    # how deep each voxel is, 1 being the end of the rim. padded, because the
+    # box can cut through the lesion
+    depth = ndimage.distance_transform_edt(np.pad(mask, 1), sampling=step / np.maximum(step, RIM_MM))[1:-1, 1:-1, 1:-1]
+    return float(values[depth > min(1.0, depth.max() / 2)].mean())
 
 
 def _sides(direction, margins):

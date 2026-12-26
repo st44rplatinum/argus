@@ -15,7 +15,8 @@ for the models.
 - **Compare with prior**: register an older scan onto the current one so they
   scroll together, then measure how a lesion changed.
 - **Lesion timeline**: mark lesions in the newest scan and follow them through
-  every earlier one: sizes, a chart, and the sum of long axes.
+  every earlier one: sizes, a chart, and the sum of long axes. The desktop app
+  adds each lesion's average HU.
 - **Anomaly detection** (research): find planted liver lesions three ways and
   compare them honestly.
 - **Desktop app**: lesion tracking in its own window, with an installer

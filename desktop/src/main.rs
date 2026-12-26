@@ -630,7 +630,11 @@ fn panel(ui: &AppWindow, view: &View) {
                     None => "measuring…".into(),
                 }
                 .into(),
-                change: "".into(),
+                // nothing to compare with yet, so its average HU goes there
+                change: match view.measured.get(&l.id) {
+                    Some(Ok(m)) => m.mean_hu.map(timeline::hu_text).unwrap_or_default().into(),
+                    _ => "".into(),
+                },
                 within: false,
                 rows: model(vec![]),
             })
@@ -709,6 +713,7 @@ fn panel(ui: &AppWindow, view: &View) {
                         change: if m.date == f.date { "".into() } else { change_text(f, m).into() },
                         within: m.date != f.date && within(f, m),
                         seen: true,
+                        hu: m.mean_hu.map(timeline::hu_text).unwrap_or_default().into(),
                     },
                     _ => LesionRow {
                         date: pretty_date(&m.date).into(),
@@ -717,6 +722,7 @@ fn panel(ui: &AppWindow, view: &View) {
                         change: "".into(),
                         within: false,
                         seen: false,
+                        hu: "".into(),
                     },
                 })
                 .collect();
@@ -2071,7 +2077,7 @@ mod tests {
         let gtv = vec![[3, 5], [7, 5], [5, 3], [5, 7], [4, 4], [4, 6], [6, 4], [6, 6]];
         let square = (0..=10).flat_map(|i| [[0, i], [10, i], [i, 0], [i, 10]]).collect();
         let contours = vec![Contour { ring: "GTV".into(), slice: 2, edge: gtv }, Contour { ring: "CTV".into(), slice: 2, edge: square }];
-        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, outline: None, contours, spread: None, margins_mm: [[10.0; 6], [0.0; 6]] };
+        let m = Measured { long_axis_mm: 4.0, short_axis_mm: 4.0, mean_hu: None, outline: None, contours, spread: None, margins_mm: [[10.0; 6], [0.0; 6]] };
         let lesions = [Lesion { id: 1, name: String::new(), point: [0.0; 3] }];
         let measured = HashMap::from([(1, Ok(m))]);
         let far = [50.0; 3];

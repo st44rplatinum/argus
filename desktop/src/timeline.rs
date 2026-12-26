@@ -24,6 +24,8 @@ pub struct Measurement {
     pub long_axis_mm: f64,
     #[serde(default)]
     pub short_axis_mm: f64,
+    /// average of the lesion without its edge. None in results saved before this
+    pub mean_hu: Option<f64>,
     #[serde(default)]
     pub reason: String,
     /// where it was looked for, mm in that scan
@@ -78,6 +80,11 @@ impl Tracked {
 
 pub fn change(from: f64, to: f64) -> String {
     format!("{:+.0}%", (to - from) / from * 100.0)
+}
+
+/// "45 HU". a whole number first, or -0.3 would read "-0 HU"
+pub fn hu_text(hu: f64) -> String {
+    format!("{} HU", hu.round() as i64)
 }
 
 #[derive(Debug, PartialEq)]
@@ -159,6 +166,13 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
             (None, Some(f)) => format!("{name}: not seen on this scan, {} on {}.", size(f), date(&f.date)),
             (_, None) => format!("{name}: not seen on any scan."),
         };
+        if let Some(hu) = lesion.at(now).and_then(|m| m.mean_hu) {
+            line.push_str(&format!(" Average {}", hu_text(hu)));
+            if let Some(was) = first.filter(|f| f.date != now).and_then(|f| f.mean_hu) {
+                line.push_str(&format!(", was {}", hu_text(was)));
+            }
+            line.push('.');
+        }
         if first.is_some_and(|f| f.date != now) && !in_sum(lesion) {
             line.push_str(" Not in the sum: first seen after the baseline.");
         }
@@ -305,6 +319,25 @@ mod tests {
         let text = summary(&t, "P1", "3");
         assert!(text.contains("Lesion 2: not seen on this scan, 8.0 × 0.0 mm on 1."));
         assert!(text.contains("Sum of long axes, 2 lesions at baseline: none on this scan, 1 of 2 measured."));
+    }
+
+    #[test]
+    fn summary_gives_the_average_hu() {
+        let hu = |date: &str, mm: f64, mean_hu: f64| Measurement { mean_hu: Some(mean_hu), ..seen(date, mm) };
+        let t = Track {
+            dates: vec!["1".into(), "2".into()],
+            lesions: vec![
+                Tracked { id: 1, measurements: vec![hu("1", 10.0, 61.6), hu("2", 20.0, -0.3)] },
+                Tracked { id: 2, measurements: vec![missing("1"), hu("2", 5.0, -45.0)] },
+                Tracked { id: 3, measurements: vec![hu("1", 8.0, 30.0), missing("2")] },
+            ],
+        };
+        let text = summary(&t, "P1", "2");
+        assert!(text.contains("was 10.0 × 0.0 mm on 1 (+100%). Average 0 HU, was 62 HU."));
+        assert!(text.contains("Lesion 2: 5.0 × 0.0 mm, not seen on earlier scans. Average -45 HU."));
+        assert!(text.contains("Lesion 3: not seen on this scan, 8.0 × 0.0 mm on 1.\n"));
+        // saved before it was measured
+        assert!(!summary(&track(), "P1", "3").contains("HU"));
     }
 
     #[test]

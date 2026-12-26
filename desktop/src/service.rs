@@ -79,6 +79,7 @@ pub type Margins = [[f64; 6]; 2];
 pub struct Measured {
     pub long_axis_mm: f64,
     pub short_axis_mm: f64,
+    pub mean_hu: Option<f64>,
     pub outline: Option<Outline>,
     #[serde(default)]
     pub contours: Vec<Contour>,

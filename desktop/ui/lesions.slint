@@ -26,6 +26,8 @@ export struct LesionRow {
     change: string,
     within: bool,
     seen: bool,
+    // average of the lesion, "45 HU". empty when not measured
+    hu: string,
 }
 
 export struct LesionCard {
@@ -602,7 +604,7 @@ export component LesionPanel inherits Rectangle {
                 }
 
                 for row[r] in card.rows: Rectangle {
-                    height: 22px;
+                    height: row.hu == "" ? 22px : 36px;
                     border-radius: 3px;
                     background: touch.has-hover ? Theme.surface-hover : transparent;
 
@@ -611,6 +613,8 @@ export component LesionPanel inherits Rectangle {
                     }
 
                     HorizontalLayout {
+                        y: 0px;
+                        height: 22px;
                         padding-left: 4px;
                         padding-right: 4px;
                         spacing: 8px;
@@ -623,6 +627,17 @@ export component LesionPanel inherits Rectangle {
                             horizontal-alignment: right;
                             color: row.within ? Theme.text-secondary : Theme.text-primary;
                         }
+                    }
+
+                    // under the size, away from the change, which is the size's
+                    if row.hu != "": Text {
+                        x: 0px;
+                        y: 19px;
+                        width: parent.width - 120px;
+                        horizontal-alignment: right;
+                        text: "Average " + row.hu;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
                     }
                 }
             }
