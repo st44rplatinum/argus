@@ -145,7 +145,7 @@ Argus keeps the scans already there, and uninstalling asks before deleting them.
 - Follow-ups and anomaly lesions are synthetic; no real longitudinal pairs yet.
 - Lesion size is reliable when the lesion stands out from the noise; faint ones
   can leak into the liver and read too big. Up to about 11 cm; when Argus can't
-  tell where one ends, its size gets a "?".
+  tell where one ends, its size gets a "?" and no change is shown.
 - Anomaly detection covers the liver, portal venous phase only.
 - Everything runs on CPU here; TotalSegmentator takes ~2 minutes a scan.
 - Interactive segmentation waits on a GPU with ~10 GB.

@@ -27,11 +27,13 @@ PHASES = (PLAIN, GIVEN, *_PHASE_WORDS)
 
 _SIDE = r"(?:WITH|W|WITHOUT|W O|WO|PRE|POST|ΜΕ|ΧΩΡΙΣ|ΑΝΕΥ|ΠΡΟ|ΜΕΤΑ)"
 _BOTH = rf"{_SIDE} (?:AND|OR|ΚΑΙ) {_SIDE}|W W ?O|PRE POST"
-_NOT_IV = r"(?:ORAL|RECTAL|PO|HIGH|LOW) CONTRAST"
+_NOT_IV = r"(?:W O )?(?:ORAL|RECTAL|PO|HIGH|LOW) CONTRAST"
 _PLAIN = (
     r"(?:WITHOUT|W O|WO|NO|NON|PRE) (?:IV )?(?:CONTRAST|CON|CM)|NONCONTRAST|PRECONTRAST"
     r"|NCCT|NECT|UNENHANCED|NONENHANCED|NON ENHANCED|NATIVE|NATIV|PLAIN"
     r"|(?:ΧΩΡΙΣ|ΑΝΕΥ|ΠΡΟ) (?:ΕΝΔΟΦΛΕΒΙ\w* |IV )?ΣΚΙΑΓΡΑΦΙΚ\w*"
+    # "CHEST W/O" and nothing more
+    r"|W O"
 )
 _CONTRAST = r"CONTRAST|POSTCONTRAST|CECT|ΣΚΙΑΓΡΑΦΙΚ\w*"
 

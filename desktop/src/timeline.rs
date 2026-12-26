@@ -71,9 +71,20 @@ impl Spread {
     }
 }
 
+/// how far off a line drawn by hand is taken to be, about a pixel or two
+const HAND_MM: f64 = 1.0;
+
 impl Measurement {
     pub fn unclear(&self) -> bool {
         self.spread.as_ref().is_some_and(|s| s.unclear)
+    }
+
+    /// how far off the long axis can be. None in results saved before spreads
+    fn plus_minus(&self) -> Option<f64> {
+        if self.by_hand {
+            return Some(HAND_MM);
+        }
+        self.spread.as_ref().map(|s| s.plus_minus(self.long_axis_mm))
     }
 }
 
@@ -107,6 +118,8 @@ pub struct Sum {
     pub seen: usize,
     /// None when a lesion of the baseline is missing that day
     pub mm: Option<f64>,
+    /// one of the sizes in it has an unclear edge, so the sum can be wrong
+    pub unclear: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -136,7 +149,12 @@ pub fn sums(track: &Track) -> Sums {
         .map(|date| {
             let seen: Vec<&Measurement> = targets.iter().filter_map(|l| l.at(date)).collect();
             let complete = !targets.is_empty() && seen.len() == targets.len();
-            Sum { date: date.clone(), seen: seen.len(), mm: complete.then(|| seen.iter().map(|m| m.long_axis_mm).sum()) }
+            Sum {
+                date: date.clone(),
+                seen: seen.len(),
+                mm: complete.then(|| seen.iter().map(|m| m.long_axis_mm).sum()),
+                unclear: seen.iter().any(|m| m.unclear()),
+            }
         })
         .collect();
     let (unmeasured, later): (Vec<&Tracked>, Vec<&Tracked>) =
@@ -176,6 +194,10 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
         let mut line = match (lesion.at(now), first) {
             (Some(m), Some(f)) if f.date == now && earlier.is_empty() => format!("{name}: {}.", size(m)),
             (Some(m), Some(f)) if f.date == now => format!("{name}: {}, not {seen} on earlier scans.", size(m)),
+            // either size can be wrong, and then so is the change
+            (Some(m), Some(f)) if m.unclear() || f.unclear() => {
+                format!("{name}: {}, was {} on {}. No change given.", size(m), size(f), date(&f.date))
+            }
             (Some(m), Some(f)) => format!(
                 "{name}: {}, was {} on {} ({}).",
                 size(m),
@@ -205,14 +227,24 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
     if let (Some(baseline), Some(today)) = (s.baseline.as_deref(), row(now)) {
         let title = format!("Sum of long axes, {} at baseline", plural(s.targets));
         let base = row(baseline).and_then(|r| r.mm);
+        let base_unclear = row(baseline).is_some_and(|r| r.unclear);
+        let note = |unclear: bool| if unclear { " (an edge not clear)" } else { "" };
         // from the numbers as printed, so the arithmetic checks out
         lines.push(match (today.mm.map(tenth), base.map(tenth)) {
-            (Some(mm), _) if baseline == now => format!("{title}: {mm:.1} mm."),
+            (Some(mm), _) if baseline == now => format!("{title}: {mm:.1} mm{}.", note(today.unclear)),
+            (Some(mm), Some(b)) if today.unclear || base_unclear => format!(
+                "{title}: {mm:.1} mm{}, baseline {b:.1} mm{} on {}. No change given.",
+                note(today.unclear),
+                note(base_unclear),
+                date(baseline)
+            ),
             (Some(mm), Some(b)) => {
                 let mut line = format!("{title}: {mm:.1} mm, baseline {b:.1} mm on {} ({}, {:+.1} mm)", date(baseline), change(b, mm), mm - b);
                 // the smallest sum before this scan, which progression is measured from
                 let nadir = s.rows.iter().filter(|r| r.date != now).filter_map(|r| Some((tenth(r.mm?), &r.date))).min_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((n, d)) = nadir.filter(|(_, d)| *d != baseline) {
+                if s.rows.iter().any(|r| r.date != now && r.mm.is_some() && r.unclear) {
+                    line.push_str("; smallest not given, an edge in between is not clear");
+                } else if let Some((n, d)) = nadir.filter(|(_, d)| *d != baseline) {
                     line.push_str(&format!("; smallest {n:.1} mm on {} ({}, {:+.1} mm)", date(d), change(n, mm), mm - n));
                 }
                 line + "."
@@ -236,8 +268,8 @@ fn plural(n: usize) -> String {
 
 /// Whether a change in long axis is no bigger than both spreads together.
 pub fn within(a: &Measurement, b: &Measurement) -> bool {
-    let (Some(sa), Some(sb)) = (&a.spread, &b.spread) else { return false };
-    (a.long_axis_mm - b.long_axis_mm).abs() <= sa.plus_minus(a.long_axis_mm) + sb.plus_minus(b.long_axis_mm)
+    let (Some(da), Some(db)) = (a.plus_minus(), b.plus_minus()) else { return false };
+    (a.long_axis_mm - b.long_axis_mm).abs() <= da + db
 }
 
 #[cfg(test)]
@@ -291,7 +323,7 @@ mod tests {
     #[test]
     fn a_missing_lesion_leaves_no_sum() {
         let s = sums(&track());
-        assert_eq!(s.rows[1], Sum { date: "2".into(), seen: 1, mm: None });
+        assert_eq!(s.rows[1], Sum { date: "2".into(), seen: 1, mm: None, unclear: false });
     }
 
     #[test]
@@ -402,6 +434,35 @@ mod tests {
         assert!(within(&a, &b));
         assert!(!within(&a, &c));
         assert!(!within(&a, &seen("4", 25.0)));
+    }
+
+    #[test]
+    fn a_small_change_in_a_drawing_is_noise() {
+        let drawn = |mm: f64| Measurement { by_hand: true, ..seen("1", mm) };
+        assert!(within(&drawn(20.0), &drawn(20.3)));
+        assert!(!within(&drawn(20.0), &drawn(23.0)));
+        // against one argus measured
+        let measured = Measurement { spread: spread(20.0, 20.8), ..seen("2", 20.4) };
+        assert!(within(&drawn(19.5), &measured));
+        assert!(!within(&drawn(18.0), &measured));
+    }
+
+    #[test]
+    fn no_change_is_given_for_an_unclear_size() {
+        let unsure = |date: &str, mm: f64| Measurement { spread: Some(Spread { unclear: true, ..spread(mm, mm).unwrap() }), ..seen(date, mm) };
+        let mut t = track();
+        t.lesions[0].measurements = vec![unsure("1", 43.6), seen("2", 12.0), unsure("3", 41.8)];
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("was 43.6 × 0.0 mm (edge not clear, check the outline) on 1. No change given."));
+        assert!(text.contains("at baseline: 45.8 mm (an edge not clear), baseline 51.6 mm (an edge not clear) on 1. No change given."));
+        // lesion 2 is clear, so it still has one
+        assert!(text.contains("Lesion 2: 4.0 × 0.0 mm, was 8.0 × 0.0 mm on 1 (-50%)."));
+
+        // only the scan in between
+        t.lesions[0].measurements = vec![seen("1", 10.0), unsure("2", 5.0), seen("3", 20.0)];
+        t.lesions[1].measurements[1] = seen("2", 2.0);
+        assert_eq!(sums(&t).rows.iter().map(|r| r.unclear).collect::<Vec<_>>(), [false, true, false]);
+        assert!(summary(&t, "P1", "3").contains("baseline 18.0 mm on 1 (+33%, +6.0 mm); smallest not given, an edge in between is not clear."));
     }
 
     #[test]

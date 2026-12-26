@@ -333,6 +333,31 @@ def test_a_lesion_too_big_for_the_usual_box(across, noise_hu, off_mm):
     json.dumps(measured)
 
 
+def faint_lesion(across, noise_hu, seed):
+    """Liver at 60 HU with a lesion of 30 HU, in coarse noise as in a real scan."""
+    from scipy import ndimage
+
+    noise = ndimage.gaussian_filter(np.random.default_rng(seed).normal(size=(140, 140, 140)), 1.5)
+    return sitk.GetImageFromArray((np.where(ball(across), 30.0, 60.0) + noise * noise_hu / noise.std()).astype(np.float32))
+
+
+@pytest.mark.parametrize("across, noise_hu, tries", [(45, 14, 8), (70, 11, 4)])
+def test_a_faint_big_lesion_is_right_or_says_it_is_unclear(across, noise_hu, tries):
+    found = [measure_lesion(faint_lesion(across, noise_hu, seed), MIDDLE) for seed in range(tries)]
+    clear = [m["long_axis_mm"] for m in found if not m["unclear"]]
+    assert clear == pytest.approx([across] * len(clear), rel=0.13)
+    # not by calling everything unclear
+    assert len(clear) >= tries / 2
+
+
+def test_coarse_noise_is_measured_in_full():
+    from app.tasks.lesion_change import _noise
+
+    # pixels 4 mm apart still share some of it, which read 10% too low
+    noise = sitk.GetArrayFromImage(faint_lesion(0, 14, 0))
+    assert _noise(noise, 1.0) == pytest.approx(noise.std(), rel=0.05)
+
+
 def test_a_big_lesion_between_liver_and_fat():
     array = np.full((140, 140, 140), 60.0, np.float32)
     array[:, 70:, :] = -100.0

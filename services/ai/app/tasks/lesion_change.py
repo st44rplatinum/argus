@@ -49,16 +49,20 @@ SAME_LESION = (0.4, 2.5)
 WIDE_MM = (35.0, 60.0)
 # a lesion ending this close to its box may go on outside it
 EDGE_MM = 2.0
-# contrast this many times the noise is a lesion, less can be the noise itself
-CLEAR = 3.0
+# contrast this many times the noise is a lesion, less can be the noise itself:
+# the strongest speck near the point often reaches 3
+CLEAR = 3.5
+# pixels closer than this can share the same grain, and then differ too little
+GRAIN_MM = 8.0
 # liver differs by less than this between contrast phases, liver and fat by more
 SAME_SURROUNDINGS = 75.0
 
 
-def _noise(values, step):
-    """The noise in HU, from pixels `step` columns apart, which are mostly the same tissue."""
+def _noise(values, column_mm):
+    """The noise in HU, from pixels GRAIN_MM apart, which are mostly the same tissue."""
     import numpy as np
 
+    step = max(1, int(GRAIN_MM / column_mm))
     return float(np.median(np.abs(values[:, :, step:] - values[:, :, :-step]))) * 1.4826 / 2**0.5
 
 
@@ -84,7 +88,7 @@ def _piece(mask, where):
     return labels == np.bincount(found).argmax() if found.size else None
 
 
-def _box(image, index, radius_mm):
+def _box(image, index, radius_mm, smooth_mm=SMOOTH_MM):
     """The box around a voxel, smoothed, and where it starts, as (x, y, z)."""
     import numpy as np
     import SimpleITK as sitk
@@ -95,26 +99,27 @@ def _box(image, index, radius_mm):
     roi = sitk.RegionOfInterest(image, [int(v) for v in upper - lower], [int(v) for v in lower])
     # in a grainy scan the raw seed voxel can miss its own threshold, and the
     # lesion comes back empty
-    return sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), SMOOTH_MM), lower
+    return sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), smooth_mm), lower
 
 
-def _wide(image, index, seed, noise, like, around_hu, edge):
+def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
     """A lesion too big for the usual box: (mask, lower, contrast, around), or None.
 
     Most of that box is lesion, so its median says nothing about what is
     around it. So the other way round: first the piece of tissue the seed is
     in, then what lies 3 to 8 mm outside that. None when no box holds the
     piece, which is plain liver, or a lesion that looks like what it touches.
+    Also None when it is too faint for the noise left after `smooth_mm`.
     """
     import numpy as np
     import SimpleITK as sitk
     from scipy import ndimage
 
     spacing = np.asarray(image.GetSpacing())
-    band = max(5.0, 2.5 * noise)
     for radius_mm in WIDE_MM:
-        roi, lower = _box(image, index, radius_mm)
+        roi, lower = _box(image, index, radius_mm, smooth_mm)
         values = sitk.GetArrayFromImage(roi)
+        band = max(5.0, 2.5 * _noise(values, spacing[0]))
         from_seed = [(np.arange(n) - at) * step for n, at, step in zip(values.shape, (seed - lower)[::-1], spacing[::-1])]
         near = sum(d**2 for d in np.meshgrid(*from_seed, indexing="ij", sparse=True)) <= SNAP_MM**2
         inside = float(np.median(values[near]))
@@ -146,7 +151,9 @@ def _wide(image, index, seed, noise, like, around_hu, edge):
         return None
 
     contrast = inside - around
-    if abs(contrast) < max(5.0, CLEAR * noise):
+    # a band that reaches past halfway takes in what is around the lesion too,
+    # and the piece comes out too big
+    if abs(contrast) < 2 * band:
         return None
     if like and not SAME_LESION[0] <= contrast / like <= SAME_LESION[1]:
         return None
@@ -209,8 +216,7 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     around = float(np.median(values))
     contrast = inside - around
 
-    noise = _noise(values, max(1, int(4.0 / spacing[0])))
-    unclear = abs(contrast) < max(5.0, CLEAR * noise)
+    unclear = abs(contrast) < max(5.0, CLEAR * _noise(values, spacing[0]))
 
     matches = not like or SAME_LESION[0] <= contrast / like <= SAME_LESION[1]
     if matches:
@@ -225,10 +231,13 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
         unclear = unclear or _reaches(mask, spacing[::-1])
 
     if unclear:
-        wide = _wide(image, index, lower + seed, noise, like, around_hu, edge)
-        if wide:
-            mask, lower, contrast, around = wide
-            matches, unclear = True, False
+        # a faint one stands out better when smoothed more
+        for smooth_mm in (SMOOTH_MM, 2 * SMOOTH_MM):
+            wide = _wide(image, index, lower + seed, like, around_hu, edge, smooth_mm)
+            if wide:
+                mask, lower, contrast, around = wide
+                matches, unclear = True, False
+                break
 
     if not matches:
         raise NotSeen(f"no matching lesion here ({contrast:+.0f} HU against {like:+.0f} HU now)")

@@ -17,6 +17,8 @@ from app.phase import GIVEN, PHASES, PLAIN, contrast_phase, phase_from_text
         ("Delayed 5 min", "delayed"),
         ("Nephrographic", "nephrographic"),
         ("CHEST W/O CONTRAST", PLAIN),
+        ("CHEST W/O", PLAIN),
+        ("Chest w/o 5.0", PLAIN),
         ("CT wo IV contrast", PLAIN),
         ("Non-contrast 5mm", PLAIN),
         ("Pre-contrast", PLAIN),
@@ -44,7 +46,7 @@ def test_the_phase_is_read(text, phase):
 @pytest.mark.parametrize(
     "text",
     ["ABD C+/-", "C- / C+", "With and without contrast", "CT ABD W/WO CONTRAST", "CT W/ & W/O CONTRAST",
-     "Pre and post contrast", "με και χωρίς σκιαγραφικό", "Native arterial"],
+     "Pre and post contrast", "με και χωρίς σκιαγραφικό", "Native arterial", "ABD W/O & W/ CONTRAST", "ABD W/WO"],
 )
 def test_both_at_once_is_not_guessed(text):
     assert phase_from_text(text) == ""
@@ -53,7 +55,7 @@ def test_both_at_once_is_not_guessed(text):
 @pytest.mark.parametrize(
     "text",
     ["", "Lung 1.0 B70", "C-SPINE 2.0", "THORAX 70s delay", "Post op chest", "POST-OP", "Oral contrast",
-     "PAPADOPOULOS MARTHA", "STUART VENTER"],
+     "ABD W/O ORAL CONTRAST", "PAPADOPOULOS MARTHA", "STUART VENTER"],
 )
 def test_nothing_about_contrast(text):
     assert phase_from_text(text) is None
@@ -71,6 +73,7 @@ def test_the_contrast_tag_is_used_when_the_description_says_nothing():
     assert contrast_phase(series(ContrastBolusAgent="IV and oral")) == GIVEN
     # some scanners copy it onto the plain series of the same examination
     assert contrast_phase(series(SeriesDescription="NATIVE", ContrastBolusAgent="OMNIPAQUE")) == PLAIN
+    assert contrast_phase(series(SeriesDescription="CHEST W/O", ContrastBolusAgent="OMNIPAQUE")) == PLAIN
 
 
 @pytest.mark.parametrize(

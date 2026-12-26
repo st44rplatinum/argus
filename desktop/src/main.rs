@@ -599,8 +599,12 @@ fn long_axis_text(mm: f64, spread: Option<&Spread>) -> String {
     }
 }
 
-/// The change in long axis, "≈" when it is inside both spreads.
+/// The change in long axis, "≈" when it is inside both spreads. Empty when
+/// either size has a "?": it can be wrong, and then so is the change.
 fn change_text(from: &Measurement, to: &Measurement) -> String {
+    if from.unclear() || to.unclear() {
+        return String::new();
+    }
     let text = change(from.long_axis_mm, to.long_axis_mm);
     if within(from, to) { format!("≈{text}") } else { text }
 }
@@ -707,16 +711,19 @@ fn panel(ui: &AppWindow, view: &View) {
     for lesion in &track.lesions {
         let i = lesion.id;
         let seen: Vec<&Measurement> = lesion.measurements.iter().filter(|m| m.seen).collect();
-        let commands: Vec<String> = seen
+        // a line through a size with a "?" would show a change too
+        let clear: Vec<&&Measurement> = seen.iter().filter(|m| !m.unclear()).collect();
+        let commands: Vec<String> = clear
             .iter()
             .enumerate()
             .map(|(k, m)| format!("{} {:.1} {:.1}", if k == 0 { "M" } else { "L" }, x(&m.date), y(m.long_axis_mm)))
             .collect();
-        if seen.len() > 1 {
+        if clear.len() > 1 {
             lines.push(ChartLine { colour: ui_colour(colour(i)), commands: commands.join(" ").into() });
         }
         for m in seen {
-            dots.push(ChartDot { x: x(&m.date) as f32, y: y(m.long_axis_mm) as f32, colour: ui_colour(colour(i)) });
+            let shade = if m.unclear() { 0.4 } else { 1.0 };
+            dots.push(ChartDot { x: x(&m.date) as f32, y: y(m.long_axis_mm) as f32, colour: ui_colour(colour(i)).with_alpha(shade) });
         }
     }
     // the chart shows when there is a line; a lone dot still needs one
@@ -795,7 +802,8 @@ fn panel(ui: &AppWindow, view: &View) {
     show_cards(ui, cards);
 
     let sums = timeline::sums(track);
-    let base = sums.rows.iter().find(|r| Some(&r.date) == sums.baseline.as_ref()).and_then(|r| r.mm);
+    // no change from or to a sum with a "?" in it
+    let base = sums.rows.iter().find(|r| Some(&r.date) == sums.baseline.as_ref() && !r.unclear).and_then(|r| r.mm);
     let rows = sums
         .rows
         .iter()
@@ -804,12 +812,12 @@ fn panel(ui: &AppWindow, view: &View) {
         .map(|r| SumRow {
             date: pretty_date(&r.date).into(),
             text: match r.mm {
-                Some(mm) => format!("{mm:.1} mm"),
+                Some(mm) => format!("{mm:.1}{} mm", if r.unclear { "?" } else { "" }),
                 None => format!("– ({} of {} measured)", r.seen, sums.targets),
             }
             .into(),
             change: match (base, r.mm) {
-                (Some(b), Some(mm)) if Some(&r.date) != sums.baseline.as_ref() => change(b, mm).into(),
+                (Some(b), Some(mm)) if Some(&r.date) != sums.baseline.as_ref() && !r.unclear => change(b, mm).into(),
                 _ => "".into(),
             },
         })
@@ -1994,7 +2002,7 @@ fn main() -> anyhow::Result<()> {
                                     plural(track.lesions.len(), "lesion"),
                                     plural(track.dates.len(), "scan"),
                                     seen_now,
-                                    if unclear { " Where a size has a ?, Argus can't tell where the lesion ends." } else { "" },
+                                    if unclear { " Where a size has a ?, Argus can't tell where the lesion ends, so it shows no change." } else { "" },
                                     if unmeasured { " Where it says not measured, click the row and draw around the lesion." } else { "" }
                                 )
                                 .into(),
