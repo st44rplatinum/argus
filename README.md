@@ -135,7 +135,8 @@ Orthanc and the test cases, and installs per user:
 powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
 ```
 
-The result is `dist/Argus-Setup-<version>.exe`.
+The result is `dist/Argus-Setup-<version>.exe`. Installing it over an older
+Argus keeps the scans already there, and uninstalling asks before deleting them.
 
 ## Known gaps
 
