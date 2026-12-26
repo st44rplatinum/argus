@@ -74,9 +74,11 @@ It is calculated from the contour points, without argus's code.
    same code and settings as the app.
 4. **False positive:** the two long axes differ by more than the two "±" values
    added together. This is the app's own rule.
-5. **Right size:** argus's long axis is within 20% of the reference on both
-   scans.
-6. **Refused:** argus will not measure the tumour on at least one of the scans.
+5. **Right size:** on both scans, argus's long axis is within 20% of that scan's
+   own reference.
+6. **Refused:** on at least one of the scans, argus will not measure the tumour
+   or gives its size a "?". A refused tumour does not count as measured. The two
+   reasons are counted separately.
 
 Results are counted per tumour, not per scan. Two scans of one tumour are not
 independent, so counting 56 measurements would make the result look more certain
