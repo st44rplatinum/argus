@@ -28,6 +28,11 @@ def _row(date, measured):
     }
 
 
+def _not_measured(date, reason):
+    # not the same as not seen: it can well be there
+    return {"date": date, "seen": False, "unmeasured": True, "reason": reason}
+
+
 def run(request, progress):
     from ..dicomweb import client_for, load_series
     from ..nifti import volume_to_sitk
@@ -37,13 +42,22 @@ def run(request, progress):
 
     progress("fetching")
     current = volume_to_sitk(load_series(client, request["study_uid"], request["series_uid"]))
+    date = request.get("study_date") or "now"
+    by_hand = request.get("by_hand") or []
 
     # the current scan first: it says what kind of lesion each one is
     lesions = []
     for number, point in enumerate(request["points"], start=1):
         point = tuple(map(float, point))
-        now = _measure(current, point)
-        same = {"like": now["contrast_hu"], "around_hu": now["around_hu"]}
+        try:
+            measured = _measure(current, point)
+            now = _row(date, measured)
+            same = {"like": measured["contrast_hu"], "around_hu": measured["around_hu"]}
+        except ValueError as exc:
+            # one drawn by hand has its size from that, so the others can go on
+            if number - 1 not in by_hand:
+                raise
+            now, same = _not_measured(date, str(exc)), None
         lesions.append({"id": number, "point": list(point), "same": same, "now": now, "rows": []})
 
     for index, prior in enumerate(priors, start=1):
@@ -54,6 +68,11 @@ def run(request, progress):
 
         for lesion in lesions:
             then = transform.TransformPoint(tuple(lesion["point"]))
+            if lesion["same"] is None:
+                # whatever is here could be something else
+                reason = "Argus could not measure it on the current scan, so it doesn't know what to look for here"
+                lesion["rows"].append({**_not_measured(prior["date"], reason), "point": list(then)})
+                continue
             try:
                 lesion["rows"].append({**_row(prior["date"], _measure(image, then, **lesion["same"])),
                                        "point": list(then)})
@@ -62,13 +81,12 @@ def run(request, progress):
                 # point fell outside that scan, or on air.
                 lesion["rows"].append({"date": prior["date"], "seen": False, "reason": str(exc), "point": list(then)})
 
-    date = request.get("study_date") or "now"
     return {
         "dates": [p["date"] for p in priors] + [date],
         "lesions": [
             {
                 "id": lesion["id"],
-                "measurements": lesion["rows"] + [{**_row(date, lesion["now"]), "point": lesion["point"]}],
+                "measurements": lesion["rows"] + [{**lesion["now"], "point": lesion["point"]}],
             }
             for lesion in lesions
         ],

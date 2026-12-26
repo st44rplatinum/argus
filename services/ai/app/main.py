@@ -138,6 +138,9 @@ class SegmentRequest(BaseModel):
     points: list[list[float]] | None = None
     priors: list[dict] | None = None
     study_date: str | None = None
+    # which of the points have an outline drawn by hand on the current scan,
+    # counted from 0. not being able to measure those doesn't stop the job
+    by_hand: list[int] | None = None
 
 @app.get("/health")
 def health():
@@ -424,6 +427,7 @@ def create_job(request: SegmentRequest):
         parameters = {
             "priors": sorted(p["series_uid"] for p in request.priors),
             "points": [[round(v, 2) for v in p] for p in request.points],
+            "by_hand": sorted(request.by_hand or []),
         }
     elif request.model == "totalsegmentator":
         parameters["fast"] = request.fast

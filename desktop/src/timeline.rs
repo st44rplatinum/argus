@@ -28,6 +28,9 @@ pub struct Measurement {
     pub mean_hu: Option<f64>,
     #[serde(default)]
     pub reason: String,
+    /// argus could not measure it, which doesn't say that it isn't there
+    #[serde(default)]
+    pub unmeasured: bool,
     /// where it was looked for, mm in that scan
     pub point: Option<[f64; 3]>,
     pub outline: Option<Outline>,
@@ -82,6 +85,11 @@ impl Tracked {
     pub fn first_seen(&self) -> Option<&Measurement> {
         self.measurements.iter().find(|m| m.seen)
     }
+
+    /// whether it still has scans argus could not measure it on
+    pub fn unmeasured(&self) -> bool {
+        self.measurements.iter().any(|m| m.unmeasured)
+    }
 }
 
 pub fn change(from: f64, to: f64) -> String {
@@ -108,6 +116,9 @@ pub struct Sums {
     pub rows: Vec<Sum>,
     /// lesions first seen after the baseline: (id, date)
     pub later: Vec<(usize, String)>,
+    /// lesions without a size at the baseline because argus could not measure
+    /// them. they may have been there
+    pub unmeasured: Vec<usize>,
 }
 
 /// Only lesions present at the first measured scan count. A lesion that
@@ -128,13 +139,10 @@ pub fn sums(track: &Track) -> Sums {
             Sum { date: date.clone(), seen: seen.len(), mm: complete.then(|| seen.iter().map(|m| m.long_axis_mm).sum()) }
         })
         .collect();
-    let later = track
-        .lesions
-        .iter()
-        .filter(|l| !targets.iter().any(|t| t.id == l.id))
-        .filter_map(|l| l.first_seen().map(|m| (l.id, m.date.clone())))
-        .collect();
-    Sums { baseline, targets: targets.len(), rows, later }
+    let (unmeasured, later): (Vec<&Tracked>, Vec<&Tracked>) =
+        track.lesions.iter().filter(|l| !targets.iter().any(|t| t.id == l.id)).partition(|l| l.unmeasured());
+    let later = later.iter().filter_map(|l| l.first_seen().map(|m| (l.id, m.date.clone()))).collect();
+    Sums { baseline, targets: targets.len(), rows, later, unmeasured: unmeasured.iter().map(|l| l.id).collect() }
 }
 
 fn size(m: &Measurement) -> String {
@@ -163,9 +171,11 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
     for lesion in &track.lesions {
         let first = lesion.first_seen();
         let name = label(lesion.id);
+        // "not seen" would read as if it wasn't there
+        let seen = if lesion.unmeasured() { "measured" } else { "seen" };
         let mut line = match (lesion.at(now), first) {
             (Some(m), Some(f)) if f.date == now && earlier.is_empty() => format!("{name}: {}.", size(m)),
-            (Some(m), Some(f)) if f.date == now => format!("{name}: {}, not seen on earlier scans.", size(m)),
+            (Some(m), Some(f)) if f.date == now => format!("{name}: {}, not {seen} on earlier scans.", size(m)),
             (Some(m), Some(f)) => format!(
                 "{name}: {}, was {} on {} ({}).",
                 size(m),
@@ -173,8 +183,8 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
                 date(&f.date),
                 change(tenth(f.long_axis_mm), tenth(m.long_axis_mm))
             ),
-            (None, Some(f)) => format!("{name}: not seen on this scan, {} on {}.", size(f), date(&f.date)),
-            (_, None) => format!("{name}: not seen on any scan."),
+            (None, Some(f)) => format!("{name}: not {seen} on this scan, {} on {}.", size(f), date(&f.date)),
+            (_, None) => format!("{name}: not {seen} on any scan."),
         };
         if let Some(hu) = lesion.at(now).and_then(|m| m.mean_hu) {
             line.push_str(&format!(" Average {}", hu_text(hu)));
@@ -183,7 +193,9 @@ pub fn summary(track: &Track, patient: &str, now: &str, label: &dyn Fn(usize) ->
             }
             line.push('.');
         }
-        if first.is_some_and(|f| f.date != now) && !in_sum(lesion) {
+        if s.unmeasured.contains(&lesion.id) {
+            line.push_str(" Not in the sum: not measured at baseline.");
+        } else if first.is_some_and(|f| f.date != now) && !in_sum(lesion) {
             line.push_str(" Not in the sum: first seen after the baseline.");
         }
         lines.push(line);
@@ -400,6 +412,32 @@ mod tests {
         // saved before this was known
         let old: Spread = serde_json::from_str(r#"{"low_mm":1,"high_mm":2,"tries":9,"measured":9}"#).unwrap();
         assert!(!old.unclear);
+    }
+
+    #[test]
+    fn a_lesion_argus_could_not_measure_is_not_called_unseen() {
+        let unmeasured = |date: &str| Measurement { unmeasured: true, ..missing(date) };
+        let by_hand = |date: &str, mm: f64| Measurement { by_hand: true, ..seen(date, mm) };
+        let mut t = track();
+
+        // drawn on this scan only
+        t.lesions[1].measurements = vec![unmeasured("1"), unmeasured("2"), by_hand("3", 4.0)];
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("Lesion 2: 4.0 × 0.0 mm (drawn by hand), not measured on earlier scans. Not in the sum: not measured at baseline."));
+        assert!(text.contains("Sum of long axes, 1 lesion at baseline: 20.0 mm, baseline 10.0 mm on 1"));
+        let s = sums(&t);
+        assert_eq!((s.unmeasured, s.later), (vec![2], vec![(3, "2".to_string())]));
+
+        // and at the baseline, so it counts
+        t.lesions[1].measurements[0] = by_hand("1", 8.0);
+        let text = summary(&t, "P1", "3");
+        assert!(text.contains("Lesion 2: 4.0 × 0.0 mm (drawn by hand), was 8.0 × 0.0 mm (drawn by hand) on 1 (-50%).\n"));
+        assert!(text.contains("Sum of long axes, 2 lesions at baseline: 24.0 mm, baseline 18.0 mm on 1"));
+        assert!(sums(&t).unmeasured.is_empty());
+
+        // the drawings removed again
+        t.lesions[1].measurements = vec![unmeasured("1"), unmeasured("2"), unmeasured("3")];
+        assert!(summary(&t, "P1", "3").contains("Lesion 2: not measured on any scan. Not in the sum"));
     }
 
     #[test]

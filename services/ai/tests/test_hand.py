@@ -71,3 +71,37 @@ def test_the_service_measures_a_drawing_on_its_slice(monkeypatch):
     assert found["outline"]["slice"] == 1 and len(found["outline"]["long_axis"]) == 2
     assert ask(circle(20).tolist(), 3).status_code == 422, "no such slice"
     assert ask([[5, 5], [5, 9]], 1).status_code == 422, "a line"
+
+
+def test_track_goes_on_past_a_lesion_only_the_doctor_could_outline(monkeypatch):
+    import SimpleITK as sitk
+
+    from app.tasks import track
+
+    # a dark lesion in liver, and air beside it, which can't be measured
+    z, y, x = np.indices((40, 40, 60))
+    array = np.where((z - 20) ** 2 + (y - 20) ** 2 + (x - 20) ** 2 <= 81, -10.0, 30.0).astype(np.float32)
+    array[:, :, 48:] = -1000.0
+    image = sitk.GetImageFromArray(array)
+    monkeypatch.setattr("app.dicomweb.client_for", lambda url: None)
+    monkeypatch.setattr("app.dicomweb.load_series", lambda client, study, series: image)
+    monkeypatch.setattr("app.nifti.volume_to_sitk", lambda volume: volume)
+    monkeypatch.setattr(track, "transform_for", lambda key, fixed, moving: sitk.TranslationTransform(3))
+    request = {
+        "dicomweb_url": "", "study_uid": "s2", "series_uid": "now", "study_date": "20250701",
+        "points": [[20, 20, 20], [55, 20, 20]],
+        "priors": [{"study_uid": "s1", "series_uid": "old", "date": "20240101", "registration_key": "key"}],
+    }
+
+    # not drawn, or only the other one is
+    for by_hand in (None, [0]):
+        with pytest.raises(ValueError, match="air or gas"):
+            track.run({**request, "by_hand": by_hand}, lambda stage: None)
+
+    result = track.run({**request, "by_hand": [1]}, lambda stage: None)
+    json.dumps(result)
+    followed, drawn = (lesion["measurements"] for lesion in result["lesions"])
+    assert [(m["date"], m["seen"]) for m in followed] == [("20240101", True), ("20250701", True)]
+    assert [(m["date"], m["seen"], m["unmeasured"]) for m in drawn] == [("20240101", False, True), ("20250701", False, True)]
+    # where to open that scan to draw on it
+    assert drawn[0]["point"] == pytest.approx([55, 20, 20])

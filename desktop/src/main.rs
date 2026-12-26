@@ -761,7 +761,7 @@ fn panel(ui: &AppWindow, view: &View) {
                     },
                     _ => LesionRow {
                         date: pretty_date(&m.date).into(),
-                        size: "not seen".into(),
+                        size: if m.unmeasured { "not measured" } else { "not seen" }.into(),
                         volume: "".into(),
                         change: "".into(),
                         within: false,
@@ -777,7 +777,7 @@ fn panel(ui: &AppWindow, view: &View) {
                 colour: ui_colour(colour(lesion.id)),
                 latest: last
                     .map(|m| format!("{} mm", long_axis_text(m.long_axis_mm, m.spread.as_ref())))
-                    .unwrap_or("not seen".into())
+                    .unwrap_or(if lesion.unmeasured() { "not measured" } else { "not seen" }.into())
                     .into(),
                 change: match (first, last) {
                     (Some(f), Some(l)) if f.date != l.date => change_text(f, l).into(),
@@ -799,11 +799,13 @@ fn panel(ui: &AppWindow, view: &View) {
     let rows = sums
         .rows
         .iter()
+        // with nothing measured at all there is no sum
+        .filter(|_| sums.targets > 0)
         .map(|r| SumRow {
             date: pretty_date(&r.date).into(),
             text: match r.mm {
                 Some(mm) => format!("{mm:.1} mm"),
-                None => format!("– ({} of {} seen)", r.seen, sums.targets),
+                None => format!("– ({} of {} measured)", r.seen, sums.targets),
             }
             .into(),
             change: match (base, r.mm) {
@@ -817,9 +819,12 @@ fn panel(ui: &AppWindow, view: &View) {
     let later = sums
         .later
         .iter()
-        .map(|(id, date)| format!("{} is not in the sum: first seen {}.", store::label(&view.lesions, *id), pretty_date(date)).into())
-        .collect();
-    ui.set_later(model(later));
+        .map(|(id, date)| format!("{} is not in the sum: first seen {}.", store::label(&view.lesions, *id), pretty_date(date)));
+    let unmeasured = sums
+        .unmeasured
+        .iter()
+        .map(|id| format!("{} is not in the sum: no size at baseline. Click that row and draw around it.", store::label(&view.lesions, *id)));
+    ui.set_later(model(later.chain(unmeasured).map(|text| text.into()).collect()));
 }
 
 fn register_stage(stage: &str) -> &'static str {
@@ -1521,7 +1526,7 @@ fn main() -> anyhow::Result<()> {
         let date = row.map_or(&view.patient[0].study_date, |m| &m.date).clone();
         let Some(uid) = view.patient.iter().find(|s| s.study_date == date).map(|s| s.series_uid.clone()) else { return };
         view.drawn.retain(|d| d.lesion != id || d.scan != uid);
-        ui.set_status(format!("Drawing removed. Lesion {id} on {} is what Argus measured again.", pretty_date(&date)).into());
+        ui.set_status(format!("Drawing removed. Lesion {id} on {} is back to Argus's own result.", pretty_date(&date)).into());
         drawings_changed(&ui, &mut view);
     });
 
@@ -1694,10 +1699,12 @@ fn main() -> anyhow::Result<()> {
         stop_drawing(&ui, &mut view);
         let generation = view.generation;
         let (current, priors, points) = (view.patient[0].clone(), view.patient[1..].to_vec(), view.lesions.iter().map(|l| l.point).collect::<Vec<_>>());
+        // by place in `points`: the service doesn't know our numbers
+        let by_hand: Vec<usize> = (0..view.lesions.len()).filter(|i| view.by_hand(view.lesions[*i].id).is_some()).collect();
         ui.set_status("Tracking. Each earlier scan not yet aligned takes 1-2 minutes.".into());
         panel(&ui, &view);
         spawn(&sender, &ui.as_weak(), move |deliver| {
-            let result = service::track(&current, &priors, &points, |stage| {
+            let result = service::track(&current, &priors, &points, &by_hand, |stage| {
                 deliver(Loaded::TrackStage(generation, track_stage(stage)))
             });
             deliver(Loaded::Track(generation, result));
@@ -1717,6 +1724,7 @@ fn main() -> anyhow::Result<()> {
         let (c, r) = (c as usize, r as usize);
         let label = view.track.as_ref().map(|t| store::label(&view.lesions, t.lesions[c].id)).unwrap_or_default();
         let what = match (&m.outline, m.seen) {
+            (_, false) if m.unmeasured => format!("not measured. {}. Draw around it to give it a size.", m.reason),
             (_, false) => format!("not seen. {}", m.reason),
             (Some(_), true) if m.by_hand => "the outline is what you drew, the white line its long axis.".into(),
             (Some(_), true) => "the outline is what was measured, the white line its long axis.".into(),
@@ -1979,20 +1987,31 @@ fn main() -> anyhow::Result<()> {
                             hand::apply(&mut track, &view.drawn, &view.patient);
                             let seen_now = track.lesions.iter().filter(|l| l.at(&view.patient[0].study_date).is_some()).count();
                             let unclear = track.lesions.iter().any(|l| l.measurements.iter().any(Measurement::unclear));
+                            let unmeasured = track.lesions.iter().any(|l| l.unmeasured());
                             ui.set_status(
                                 format!(
-                                    "Tracked {} through {}, {} measured on the current scan. Click a row to see it.{}",
+                                    "Tracked {} through {}, {} measured on the current scan. Click a row to see it.{}{}",
                                     plural(track.lesions.len(), "lesion"),
                                     plural(track.dates.len(), "scan"),
                                     seen_now,
-                                    if unclear { " Where a size has a ?, Argus can't tell where the lesion ends." } else { "" }
+                                    if unclear { " Where a size has a ?, Argus can't tell where the lesion ends." } else { "" },
+                                    if unmeasured { " Where it says not measured, click the row and draw around the lesion." } else { "" }
                                 )
                                 .into(),
                             );
                             view.track = Some(track);
                             persist(&ui, &view);
                         }
-                        Err(error) => ui.set_status(format!("Tracking failed: {error}").into()),
+                        Err(error) => {
+                            let stuck = view.lesions.iter().filter(|l| view.by_hand(l.id).is_none() && matches!(view.measured.get(&l.id), Some(Err(_))));
+                            let stuck: Vec<String> = stuck.map(|l| format!("lesion {}", l.id)).collect();
+                            let why = if stuck.is_empty() {
+                                String::new()
+                            } else {
+                                format!(". Not measured on this scan: {}. Draw around it or delete it, then track again.", stuck.join(", "))
+                            };
+                            ui.set_status(format!("Tracking failed: {error}{why}").into());
+                        }
                     }
                     show(&ui, &view);
                     panel(&ui, &view);
@@ -2062,7 +2081,9 @@ fn main() -> anyhow::Result<()> {
                             .into(),
                         ),
                         Ok(_) => {}
-                        Err(e) => ui.set_status(format!("Lesion {id} could not be measured: {e}").into()),
+                        // its size comes from the drawing
+                        Err(_) if view.by_hand(id).is_some() => {}
+                        Err(e) => ui.set_status(format!("Lesion {id} could not be measured: {e}. Draw around it to give it a size.").into()),
                     }
                     if view.announce == Some(id) {
                         view.announce = None;

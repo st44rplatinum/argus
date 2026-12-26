@@ -219,7 +219,9 @@ pub fn place(current: &Scan, earlier: &Scan, points: &[[f64; 3]]) -> Result<Vec<
 }
 
 /// Follow lesions (points in the current scan, mm) through every earlier scan.
-pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl FnMut(&str)) -> Result<Track> {
+/// `by_hand` says which of them are drawn by hand on the current one: argus
+/// not being able to measure those doesn't stop the others.
+pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], by_hand: &[usize], stage: impl FnMut(&str)) -> Result<Track> {
     let priors: Vec<Value> = priors
         .iter()
         .map(|p| json!({"study_uid": p.study_uid, "series_uid": p.series_uid, "date": p.study_date}))
@@ -230,6 +232,7 @@ pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl F
         "series_uid": current.series_uid,
         "study_date": current.study_date,
         "points": points,
+        "by_hand": by_hand,
         "priors": priors,
     });
     Ok(serde_json::from_value(run_job(request, stage)?)?)
