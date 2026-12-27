@@ -55,7 +55,12 @@ CLEAR = 3.5
 # pixels closer than this can share the same grain, and then differ too little
 GRAIN_MM = 8.0
 # liver differs by less than this between contrast phases, liver and fat by more
+# liver differs by less than this between contrast phases, liver and fat by more
 SAME_SURROUNDINGS = 75.0
+# balls to fill the lung with. one has to be too big to fit inside the tumour
+BALLS_MM = (10.0, 15.0, 20.0, 30.0, 40.0)
+# darker than this is lung or air
+LUNG_HU = -500.0
 
 
 def _noise(values, column_mm):
@@ -167,6 +172,90 @@ def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
     mask = _piece((values >= lower_hu) & (values <= upper_hu) & (away <= 3), core)
     return None if mask is None else (mask, lower, contrast, around)
 
+def _within(shape, centre, spacing, radius_mm):
+    """The voxels of a box within radius_mm of one of them, centre and spacing as (x, y, z)."""
+    import numpy as np
+
+    steps = [(np.arange(n) - at) * step for n, at, step in zip(shape, centre[::-1], spacing[::-1])]
+    return sum(d**2 for d in np.meshgrid(*steps, indexing="ij", sparse=True)) <= radius_mm**2
+
+
+def _away(mask, spacing):
+    """How far each voxel is from a mask in mm, 0 or less inside it."""
+    import numpy as np
+    import SimpleITK as sitk
+
+    image = sitk.GetImageFromArray(mask.astype(np.uint8))
+    image.SetSpacing([float(step) for step in spacing])
+    return sitk.GetArrayFromImage(
+        sitk.SignedMaurerDistanceMap(image, insideIsPositive=False, squaredDistance=False, useImageSpacing=True))
+
+
+def _one_lump(mask, long_mm, spacing):
+    """Whether a mask is one lump, and not one with a big vessel running into it."""
+    from ..recist import axial_axes
+
+    deep = _away(~mask, spacing)
+    cut = 0.7 * float(deep.max())
+    trimmed = mask & (_away(deep > cut, spacing) <= cut + 1)
+    if long_mm > 5.5 * float(deep.max()):
+        return False
+    return axial_axes(trimmed, spacing[::-1])["long_mm"] >= 0.8 * long_mm
+
+
+def _on_wall(image, index, like, edge):
+    """A lung tumour that touches the chest wall: (mask, lower, contrast, around), or None.
+
+    The wall has the tumour's own HU, so only the shape tells them apart. A ball
+    rolled along the wall from outside the lung stays in the wall if it is too big
+    to fit inside the tumour, and the tissue it can't reach is the tumour. Which
+    ball is big enough isn't known, so two in a row must agree on the size.
+    """
+    import numpy as np
+    import SimpleITK as sitk
+
+    from ..recist import axial_axes
+
+    spacing = np.asarray(image.GetSpacing())
+    roi, lower = _box(image, index, WIDE_MM[-1])
+    values = sitk.GetArrayFromImage(roi)
+    # the point itself: _snap can move it into the wall
+    near = _within(values.shape, index - lower, spacing, SNAP_MM)
+    close = _within(values.shape, index - lower, spacing, BALLS_MM[-1])
+
+    # the lung next to it, not the air outside the body
+    lung = _piece(values < LUNG_HU, close)
+    if lung is None or lung.mean() < 0.1:
+        return None
+    around = float(np.median(values[lung]))
+    contrast = float(np.median(values[near & (values > LUNG_HU)])) - around
+    if like and not SAME_LESION[0] <= contrast / like <= SAME_LESION[1]:
+        return None
+    tissue = values >= around + contrast * edge
+    to_lung = _away(_piece(~tissue, close), spacing)
+
+    before = None
+    for ball in BALLS_MM:
+        # where the ball's centre fits, then the tissue it can't reach from there
+        room = to_lung > ball
+        if not room.any():
+            return None
+        left = tissue & (_away(room, spacing) > ball)
+
+        # without what is thinner than 4 mm, as in _wide
+        thick = sitk.BinaryMorphologicalOpening(
+            sitk.GetImageFromArray(left.astype(np.uint8)), [int(np.ceil(2.0 / step)) for step in spacing])
+        core = _piece(sitk.GetArrayFromImage(thick) > 0, near)
+        mask = None if core is None else left & (_away(core, spacing) <= 3)
+        if mask is None or _reaches(mask, spacing[::-1]):
+            before = None
+            continue
+
+        long_mm = axial_axes(mask, spacing[::-1])["long_mm"]
+        if before and abs(long_mm - before) <= 0.1 * long_mm:
+            return (mask, lower, contrast, around) if _one_lump(mask, long_mm, spacing) else None
+        before = long_mm
+    return None
 
 def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None, edge=0.5, around_hu=None,
                    mean_hu=True):
@@ -233,11 +322,14 @@ def measure_lesion(image, seed_point, radius_mm=20.0, like=None, margins_mm=None
     if unclear:
         # a faint one stands out better when smoothed more
         for smooth_mm in (SMOOTH_MM, 2 * SMOOTH_MM):
-            wide = _wide(image, index, lower + seed, like, around_hu, edge, smooth_mm)
-            if wide:
-                mask, lower, contrast, around = wide
-                matches, unclear = True, False
+            found = _wide(image, index, lower + seed, like, around_hu, edge, smooth_mm)
+            if found:
                 break
+        else:
+            found = _on_wall(image, index, like, edge)
+        if found:
+            mask, lower, contrast, around = found
+            matches, unclear = True, False
 
     if not matches:
         raise NotSeen(f"no matching lesion here ({contrast:+.0f} HU against {like:+.0f} HU now)")

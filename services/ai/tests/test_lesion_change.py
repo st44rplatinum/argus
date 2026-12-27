@@ -398,3 +398,31 @@ def test_what_is_beyond_the_liver_is_not_noise(across):
     measured = measure_lesion(sitk.GetImageFromArray(array.astype(np.float32)), MIDDLE)
     assert measured["long_axis_mm"] == pytest.approx(across, rel=0.06)
     assert measured["unclear"] is False
+
+
+
+def on_the_chest_wall(across, off_mm, vessel=False):
+    """A lung tumour with its centre off_mm from a 25 mm chest wall, air outside it, and that centre."""
+    z, y, x = np.indices((140, 140, 140))
+    array = np.where(x >= 115, -1000.0, np.where(x >= 90, 50.0, -850.0))
+    if vessel:
+        array[((z - 70) ** 2 + (y - 75) ** 2 <= 25) & (x > 40) & (x < 82)] = 40.0
+    array[((z - 70) ** 2 + (y - 70) ** 2 + (x - 90 + off_mm) ** 2 <= across**2 / 4) & (x < 90)] = 40.0
+    array += np.random.default_rng(0).normal(0, 10, array.shape)
+    return sitk.GetImageFromArray(array.astype(np.float32)), (90.0 - off_mm, 70.0, 70.0)
+
+
+@pytest.mark.parametrize("across, off_mm", [(15, 5), (25, 8), (40, 12)])
+def test_a_tumour_on_the_chest_wall_is_measured_without_the_wall(across, off_mm):
+    measured = measure_lesion(*on_the_chest_wall(across, off_mm))
+    assert measured["long_axis_mm"] == pytest.approx(across, rel=0.1)
+    assert measured["unclear"] is False
+
+
+def test_a_big_vessel_running_into_it_is_unclear():
+    assert measure_lesion(*on_the_chest_wall(25, 8, vessel=True))["unclear"] is True
+
+
+def test_the_plain_chest_wall_is_not_a_tumour():
+    image, _ = on_the_chest_wall(0, -60)
+    assert measure_lesion(image, (88.0, 70.0, 70.0))["unclear"] is True
