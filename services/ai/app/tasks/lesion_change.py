@@ -107,18 +107,29 @@ def _box(image, index, radius_mm, smooth_mm=SMOOTH_MM):
     return sitk.SmoothingRecursiveGaussian(sitk.Cast(roi, sitk.sitkFloat32), smooth_mm), lower
 
 
+def _ball(spacing):
+    """A ball 2 mm in radius, in voxels. On slices of 4 mm or more it is one slice thick,
+    because over three of them it would take off thin lesions too.
+    """
+    import numpy as np
+
+    return [int(np.ceil(2.0 / step)) if step < 4 else 0 for step in spacing]
+
+
 def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
     """A lesion too big for the usual box: (mask, lower, contrast, around), or None.
 
     Most of that box is lesion, so its median says nothing about what is
     around it. So the other way round: first the piece of tissue the seed is
-    in, then what lies 3 to 8 mm outside that. None when no box holds the
+    in, then what lies a few mm outside that. None when no box holds the
     piece, which is plain liver, or a lesion that looks like what it touches.
     Also None when it is too faint for the noise left after `smooth_mm`.
     """
     import numpy as np
     import SimpleITK as sitk
     from scipy import ndimage
+
+    from ..recist import axial_axes
 
     spacing = np.asarray(image.GetSpacing())
     for radius_mm in WIDE_MM:
@@ -133,7 +144,7 @@ def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
         # liver's blurred surface, which can have the lesion's own HU
         piece = sitk.BinaryThreshold(roi, inside - band, inside + band)
         piece = sitk.BinaryMorphologicalClosing(piece, [1, 1, 1])
-        piece = sitk.BinaryMorphologicalOpening(piece, [int(np.ceil(2.0 / step)) for step in spacing])
+        piece = sitk.BinaryMorphologicalOpening(piece, _ball(spacing))
         core = _piece(sitk.GetArrayFromImage(piece) > 0, near)
         if core is None:
             return None
@@ -143,7 +154,11 @@ def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
         return None
 
     away = ndimage.distance_transform_edt(~core, sampling=spacing[::-1])
-    shell = values[(away > 3) & (away <= 8)]
+    # the edge is blurred, so in a clear lesion the piece ends further inside it,
+    # often more than 3 mm on thick slices, so look and grow further out
+    clear = abs(np.median(values[(away > 3) & (away <= 8)]) - inside) > 5 * band
+    reach = 6.0 if clear else 3.0
+    shell = values[(away > reach) & (away <= reach + 5)]
     # it can touch liver on one side and fat on the other, so each side is cut
     # halfway to its own neighbour
     sides = {}
@@ -168,9 +183,40 @@ def _wide(image, index, seed, like, around_hu, edge, smooth_mm):
 
     lower_hu = inside + (sides["down"] - inside) * (1 - edge) if "down" in sides else inside - abs(contrast)
     upper_hu = inside + (sides["up"] - inside) * (1 - edge) if "up" in sides else inside + abs(contrast)
-    # never more than 3 mm from the piece, so it can't leak
-    mask = _piece((values >= lower_hu) & (values <= upper_hu) & (away <= 3), core)
-    return None if mask is None else (mask, lower, contrast, around)
+    tissue = (values >= lower_hu) & (values <= upper_hu)
+    # never further than that from the piece, so it can't leak. the ends of a long
+    # clear one are further out, so there twice that, but only where it is thick
+    mask = _piece(tissue & (away <= (2 * reach if clear else reach)), core)
+    if clear and mask is not None:
+        mask = _piece(mask & (_thick(mask, spacing, 0.4)[0] | (away <= 3)), core)
+    if mask is None:
+        return None
+
+    # what goes on well past that is a vessel, or something it touches. its
+    # first bit is in the mask, so take that off again
+    beyond = sitk.BinaryMorphologicalOpening(
+        sitk.GetImageFromArray((tissue & (away <= 3 * reach)).astype(np.uint8)), _ball(spacing))
+    beyond = _piece((sitk.GetArrayFromImage(beyond) > 0) | core, core) & (away > 2 * reach)
+    if beyond.any():
+        whole_mm = axial_axes(mask, spacing[::-1])["long_mm"]
+        lump = _thick(mask, spacing, 0.7, 0.0)[0]
+        without = _piece(mask & (lump | (_away(beyond, spacing) > 3 * reach + 1)), core)
+        if without is None:
+            return None
+        long_mm = axial_axes(without, spacing[::-1])["long_mm"]
+        # still a lot longer than its thick part, so more of the vessel can be left
+        if axial_axes(lump, spacing[::-1])["long_mm"] < 0.75 * long_mm:
+            return None
+        # too much for a vessel is an organ, and then this can take off the lesion's own edge
+        if beyond.sum() > 0.25 * mask.sum() and long_mm < 0.9 * whole_mm:
+            return None
+        mask = without
+
+    # a thick vessel can be in the piece itself, and then the size is wrong
+    lump, _ = _thick(mask, spacing, 0.5)
+    if axial_axes(lump, spacing[::-1])["long_mm"] < 0.9 * axial_axes(mask, spacing[::-1])["long_mm"]:
+        return None
+    return mask, lower, contrast, around
 
 def _within(shape, centre, spacing, radius_mm):
     """The voxels of a box within radius_mm of one of them, centre and spacing as (x, y, z)."""
@@ -191,16 +237,29 @@ def _away(mask, spacing):
         sitk.SignedMaurerDistanceMap(image, insideIsPositive=False, squaredDistance=False, useImageSpacing=True))
 
 
+def _thick(mask, spacing, share, spare_mm=1.0):
+    """A mask without what is thinner than a share of its thickest part, and how deep that part is in mm.
+    `spare_mm` leaves a little more on, so that a plain lump keeps all of its edge.
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    # only the part of the box it is in, which is a lot faster
+    part = ndimage.find_objects(mask.astype(np.uint8))[0]
+    whole = np.pad(ndimage.binary_fill_holes(mask[part]), 1)
+    deep = _away(~whole, spacing)
+    most = float(deep.max())
+    kept = np.zeros_like(mask)
+    kept[part] = (whole & (_away(deep > share * most, spacing) <= share * most + spare_mm))[1:-1, 1:-1, 1:-1]
+    return kept, most
+
+
 def _one_lump(mask, long_mm, spacing):
     """Whether a mask is one lump, and not one with a big vessel running into it."""
     from ..recist import axial_axes
 
-    deep = _away(~mask, spacing)
-    cut = 0.7 * float(deep.max())
-    trimmed = mask & (_away(deep > cut, spacing) <= cut + 1)
-    if long_mm > 5.5 * float(deep.max()):
-        return False
-    return axial_axes(trimmed, spacing[::-1])["long_mm"] >= 0.8 * long_mm
+    lump, deep = _thick(mask, spacing, 0.7)
+    return long_mm <= 5.5 * deep and axial_axes(lump, spacing[::-1])["long_mm"] >= 0.8 * long_mm
 
 
 def _on_wall(image, index, like, edge):
