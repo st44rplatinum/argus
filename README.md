@@ -15,18 +15,22 @@ for the models.
 - **Compare with prior**: register an older scan onto the current one so they
   scroll together, then measure how a lesion changed.
 - **Lesion timeline**: mark lesions in the newest scan and follow them through
-  every earlier one: sizes, a chart, and the sum of long axes.
+  every earlier one: sizes, a chart, and the sum of long axes. The desktop app
+  adds each lesion's average HU.
 - **Anomaly detection** (research): find planted liver lesions three ways and
   compare them honestly.
 - **Desktop app**: lesion tracking in its own window, with an installer
   that needs no admin rights. Each measurement shows the outline it came from,
   the results copy as a summary for the report, and each patient's lesions,
-  rulers and results are still there next time. A lesion is outlined and
+  rulers and results are still there next time. When a newer scan comes in,
+  the lesions are found again on it. An exam with several series is one visit,
+  and which series is measured can be changed. A lesion is outlined and
   measured as soon as it is marked. Each size comes with how much it depends
   on where the edge is drawn (25.0 ± 1.1 mm), and a change smaller than that
-  is greyed out. CTV and PTV margins, set in mm, can be drawn around each
-  lesion. Zoom buttons, pan, a ruler, window presets and the HU value under
-  the mouse.
+  is greyed out. Where an outline is wrong, it can be drawn by hand on one
+  slice, and Argus's own can be put back. CTV and PTV margins, set in mm, can
+  be drawn around each lesion Argus outlined. Zoom buttons, pan, a ruler,
+  window presets and the HU value under the mouse.
 
 ![Desktop app, three lesions tracked through four scans](screenshots/desktop-tracked.png)
 
@@ -156,13 +160,15 @@ Orthanc and the test cases, and installs per user:
 powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
 ```
 
-The result is `dist/Argus-Setup-<version>.exe`.
+The result is `dist/Argus-Setup-<version>.exe`. Installing it over an older
+Argus keeps the scans already there, and uninstalling asks before deleting them.
 
 ## Known gaps
 
 - Follow-ups and anomaly lesions are synthetic; no real longitudinal pairs yet.
 - Lesion size is reliable when the lesion stands out from the noise; faint ones
-  can leak into the liver and read too big.
+  can leak into the liver and read too big. Up to about 11 cm; when Argus can't
+  tell where one ends, its size gets a "?" and no change is shown.
 - Anomaly detection covers the liver, portal venous phase only.
 - Everything runs on CPU here; TotalSegmentator takes ~2 minutes a scan.
 - Interactive segmentation waits on a GPU with ~10 GB.

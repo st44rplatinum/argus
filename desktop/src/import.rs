@@ -24,7 +24,7 @@ pub fn text(imported: &Imported) -> String {
         [] if imported.files == 0 => "That folder has no files.".to_string(),
         [] => "No CT slices in that folder.".to_string(),
         [p] => {
-            let scans = format!("{} ({} images)", crate::plural(p.series, "scan"), p.images);
+            let scans = format!("{} series ({} images)", p.series, p.images);
             if p.new {
                 format!("Imported {scans} as {}, a new patient.", p.pseudonym)
             } else {
@@ -68,14 +68,14 @@ mod tests {
             "skipped": {"scout": 2, "screen capture": 1, "not DICOM": 1}}"#);
         assert_eq!(
             text(&imported),
-            "Imported 2 scans (380 images) as ANON-3FA2C1, a new patient. Left out: not DICOM 1, scout 2, screen capture 1."
+            "Imported 2 series (380 images) as ANON-3FA2C1, a new patient. Left out: not DICOM 1, scout 2, screen capture 1."
         );
     }
 
     #[test]
     fn a_follow_up_goes_into_the_patient() {
         let imported = read(r#"{"files": 90, "patients": [{"pseudonym": "ANON-3FA2C1", "new": false, "series": 1, "images": 90}], "skipped": {}}"#);
-        assert_eq!(text(&imported), "Imported 1 scan (90 images) into ANON-3FA2C1.");
+        assert_eq!(text(&imported), "Imported 1 series (90 images) into ANON-3FA2C1.");
     }
 
     #[test]

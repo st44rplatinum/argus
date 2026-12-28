@@ -3,11 +3,11 @@ import { Theme } from "theme.slint";
 import { TitleBar } from "title-bar.slint";
 import { Viewport, Marker, RulerLine, LegendItem } from "viewport.slint";
 import { Rail, RailItem } from "rail.slint";
-import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
+import { LesionPanel, ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
-export { RailItem } from "rail.slint";
+export { RailItem, SeriesItem } from "rail.slint";
 export { Marker, RulerLine, LegendItem } from "viewport.slint";
-export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow } from "lesions.slint";
+export { ChartLine, ChartDot, ChartLabel, LesionCard, LesionRow, SumRow, ScanNote } from "lesions.slint";
 
 component Button inherits Rectangle {
     in property <string> text;
@@ -94,11 +94,16 @@ export component AppWindow inherits Window {
     in property <[SumRow]> sums;
     in property <string> sum-title;
     in property <[string]> later;
+    in property <[ScanNote]> scan-notes;
 
     in property <string> status;
     in property <bool> can-copy;
     in property <bool> can-edit: true;
     in property <bool> measuring;
+    // drawing around a lesion, and the line so far in each viewport
+    in property <bool> outlining;
+    in property <string> outline-line;
+    in property <string> prior-outline-line;
     in property <[RulerLine]> rulers;
     // which window preset is on, -1 for none
     in property <int> preset: -1;
@@ -120,6 +125,13 @@ export component AppWindow inherits Window {
     property <[string]> systematic: ["", "", ""];
     property <[string]> random: ["", "", ""];
     in property <[LegendItem]> legend;
+    in property <bool> has-dose;
+    in property <bool> isodose;
+    // what's in the 100 % box, as typed
+    in-out property <string> dose-text;
+    in property <string> dose-note;
+    in property <string> dose-from;
+    in property <[LegendItem]> dose-lines;
     property <bool> about-open;
 
     // the Slint logo comes in a light and a dark version
@@ -135,6 +147,7 @@ export component AppWindow inherits Window {
     callback import-scans();
     callback back();
     callback pick-scan(int);
+    callback pick-series(int, int);
     callback loaded();
     // which viewport: 0 current, 1 prior
     callback scroll(int, int);
@@ -146,6 +159,13 @@ export component AppWindow inherits Window {
     callback check(int, int);
     callback copy-summary();
     callback delete-lesion(int);
+    callback rename-lesion(int, string);
+    callback draw-outline(int);
+    callback remove-drawing(int, int);
+    // which viewport, and image pixels
+    callback outline-started(int, float, float);
+    callback outline-moved(float, float);
+    callback outline-done();
     callback toggle-measuring();
     callback measured(float, float, float, float);
     callback delete-ruler();
@@ -159,6 +179,9 @@ export component AppWindow inherits Window {
     callback margin-edited(int, int, int);
     callback toggle-each-way();
     pure callback van-herk(string, string) -> string;
+    callback toggle-isodose();
+    callback dose-edited(string);
+    callback dose-left();
 
     forward-focus: keys;
 
@@ -212,6 +235,7 @@ export component AppWindow inherits Window {
                 import-scans => { root.import-scans(); }
                 back => { root.back(); }
                 pick-scan(i) => { root.pick-scan(i); }
+                pick-series(i, s) => { root.pick-series(i, s); }
             }
 
             VerticalLayout {
@@ -265,6 +289,11 @@ export component AppWindow inherits Window {
                         rulers: root.rulers;
                         measuring: root.measuring;
                         measured(x1, y1, x2, y2) => { root.measured(x1, y1, x2, y2); }
+                        outlining: root.outlining;
+                        outline-line: root.outline-line;
+                        outline-started(x, y) => { root.outline-started(0, x, y); }
+                        outline-moved(x, y) => { root.outline-moved(x, y); }
+                        outline-done => { root.outline-done(); }
                         title: root.patient-open ? "Current" : "";
                         slice: root.slice;
                         image-width: root.image-width;
@@ -299,6 +328,11 @@ export component AppWindow inherits Window {
                         date: root.prior-date;
                         slice-text: root.prior-slice-text;
                         window-text: root.prior-slice-text != "" ? root.window-text : "";
+                        outlining: root.outlining;
+                        outline-line: root.prior-outline-line;
+                        outline-started(x, y) => { root.outline-started(1, x, y); }
+                        outline-moved(x, y) => { root.outline-moved(x, y); }
+                        outline-done => { root.outline-done(); }
                         note: root.prior-note;
                         message: root.prior-message;
                         scroll(n) => { root.scroll(1, n); }
@@ -321,6 +355,7 @@ export component AppWindow inherits Window {
                 sums: root.sums;
                 sum-title: root.sum-title;
                 later: root.later;
+                scan-notes: root.scan-notes;
                 can-edit: root.can-edit;
                 margins: root.margins;
                 margins-label: root.margins-label;
@@ -333,12 +368,26 @@ export component AppWindow inherits Window {
                 margins-edited(ctv, ptv) => { root.margins-edited(ctv, ptv); }
                 margin-edited(ring, side, mm) => { root.margin-edited(ring, side, mm); }
                 toggle-each-way => { root.toggle-each-way(); }
+                has-dose: root.has-dose;
+                isodose: root.isodose;
+                dose-text <=> root.dose-text;
+                dose-note: root.dose-note;
+                dose-from: root.dose-from;
+                dose-lines: root.dose-lines;
+                toggle-isodose => { root.toggle-isodose(); }
+                dose-edited(text) => { root.dose-edited(text); }
+                dose-entered => { keys.focus(); }
+                dose-left => { root.dose-left(); }
                 van-herk-open <=> root.van-herk-open;
                 systematic <=> root.systematic;
                 random <=> root.random;
                 van-herk(systematic, random) => { root.van-herk(systematic, random) }
                 check(c, r) => { root.check(c, r); }
                 delete(c) => { root.delete-lesion(c); }
+                rename(c, name) => { root.rename-lesion(c, name); }
+                draw-outline(c) => { root.draw-outline(c); }
+                remove-drawing(c, r) => { root.remove-drawing(c, r); }
+                name-done => { keys.focus(); }
                 clear => { root.clear-lesions(); }
             }
         }

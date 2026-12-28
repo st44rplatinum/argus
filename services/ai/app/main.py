@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 
@@ -30,6 +31,7 @@ from .config import (
 from .dicom_seg import build_segmentation, store_segmentation
 from .dicomweb import Volume, client_for, load_series
 from .dose import DoseError, NoDose, load_dose
+from .phase import PHASES
 from .segment import calculate_bounding_box, threshold_segment
 
 
@@ -74,6 +76,38 @@ def cached_load_series(study_uid: str, series_uid: str) -> Volume:
     return load_series(client(), study_uid, series_uid)
 
 
+NOT_KNOWN = {"thickness_mm": None, "axial": None, "kernel": ""}
+
+
+@lru_cache(maxsize=None)
+def slice_details(study_uid: str, series_uid: str) -> dict:
+    """from one slice: they aren't in what a series search returns."""
+    found = client().search_for_instances(study_uid, series_uid, limit=1)
+    if not found:
+        return NOT_KNOWN
+    sop_uid = found[0]["00080018"]["Value"][0]
+    metadata = client().retrieve_instance_metadata(study_uid, series_uid, sop_uid)
+
+    def values(tag):
+        return metadata.get(tag, {}).get("Value") or [None]
+
+    thickness, directions = values("00180050")[0], values("00200037")
+    return {
+        "thickness_mm": float(thickness) if thickness else None,
+        # the same limits as in the app's volume.rs
+        "axial": all(abs(float(directions[i])) > 0.9 for i in (0, 4)) if len(directions) == 6 else None,
+        "kernel": str(values("00181210")[0] or ""),
+    }
+
+
+def details_or_not_known(scan: dict) -> dict:
+    try:
+        return slice_details(scan["study_uid"], scan["series_uid"])
+    except Exception:
+        # shown as unknown; a missing detail must not hide the scan
+        return NOT_KNOWN
+
+
 class SegmentRequest(BaseModel):
     study_uid: str
     series_uid: str
@@ -91,7 +125,7 @@ class SegmentRequest(BaseModel):
     phase_centred: bool = False
     exclude_case: str | None = None
 
-    # register / lesion_change: study_uid and series_uid are the current scan
+    # register / lesion_change / place: study_uid and series_uid are the current scan
     prior_study_uid: str | None = None
     prior_series_uid: str | None = None
     prior_study_date: str | None = None
@@ -100,9 +134,13 @@ class SegmentRequest(BaseModel):
     point: list[float] | None = None
 
     # track: one point per lesion, and every earlier scan to follow them through
+    # place: the points are where the lesions were marked on the prior
     points: list[list[float]] | None = None
     priors: list[dict] | None = None
     study_date: str | None = None
+    # which of the points have an outline drawn by hand on the current scan,
+    # counted from 0. not being able to measure those doesn't stop the job
+    by_hand: list[int] | None = None
 
 @app.get("/health")
 def health():
@@ -149,8 +187,14 @@ def scans():
                 "study_uid": str(study_uid),
                 "series_uid": str(series_uid),
                 "slices": int(getattr(dataset, "NumberOfSeriesRelatedInstances", 0) or 0),
+                # import writes the phase here; any other description isn't passed on
+                "phase": description if description in PHASES else "",
             }
         )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for scan, details in zip(result, pool.map(details_or_not_known, result)):
+            scan.update(details)
 
     # Stable sorts: newest first inside each patient, patients together.
     result.sort(key=lambda scan: scan["study_date"], reverse=True)
@@ -213,7 +257,11 @@ def dose(study_uid: str, series_uid: str):
     return Response(
         loaded.gy.astype("<f4").tobytes(),
         media_type="application/octet-stream",
-        headers={"X-Geometry": json.dumps(geometry, separators=(",", ":"))},
+        headers={
+            "X-Geometry": json.dumps(geometry, separators=(",", ":")),
+            # json keeps it plain ascii, which a header has to be
+            "X-Dose-From": json.dumps(loaded.made_by),
+        },
     )
 
 
@@ -273,9 +321,9 @@ class MeasureRequest(BaseModel):
 
 @app.post("/measure")
 def measure(request: MeasureRequest):
-    """One lesion in one scan, the way Track measures it, in well under a second."""
+    """One lesion in one scan, the way Track measures it. Well under a second, longer for a big one."""
     from .nifti import crop_to_sitk
-    from .tasks.lesion_change import measure_lesion, spread, shift
+    from .tasks.lesion_change import WIDE_MM, measure_lesion, shift, spread
 
     if len(request.point) != 3:
         raise HTTPException(422, "the point is x, y, z")
@@ -288,15 +336,42 @@ def measure(request: MeasureRequest):
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
 
-    # the 20 mm box measure_lesion grows in, the widest margin, and a little over
-    reach = 20.0 + max((sum(side) for side in zip(*request.margins_mm)), default=0.0) + 3.0
+    # the biggest box measure_lesion looks in, the widest margin, and a little over
+    reach = WIDE_MM[-1] + max((sum(side) for side in zip(*request.margins_mm)), default=0.0) + 3.0
     try:
         image, offset = crop_to_sitk(volume, request.point, reach)
         measured = measure_lesion(image, request.point, margins_mm=request.margins_mm)
-        measured["spread"] = spread(image, request.point, measured["long_axis_mm"])
+        measured["spread"] = {**spread(image, request.point, measured["long_axis_mm"]), "unclear": measured["unclear"]}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return shift(measured, offset)
+
+
+class DrawnRequest(BaseModel):
+    study_uid: str
+    series_uid: str
+    slice: int
+    # row and column in the stored slice, whole numbers at pixel centres
+    points: list[list[float]]
+
+
+@app.post("/measure-hand")
+def measure_drawn(request: DrawnRequest):
+    """What is inside an outline drawn by hand, on its one slice."""
+    from . import hand
+
+    try:
+        volume = cached_load_series(request.study_uid, request.series_uid)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Could not load series: {exc}") from exc
+    if not 0 <= request.slice < volume.shape[0]:
+        raise HTTPException(422, "the scan has no such slice")
+    try:
+        found = hand.measure(request.points, volume.array[request.slice], volume.spacing[1:])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    found["outline"] = {"slice": request.slice, "edge": found.pop("edge"), "long_axis": found.pop("long_axis")}
+    return found
 
 
 # a change to the model or to any service code starts the cache afresh
@@ -330,7 +405,7 @@ def create_job(request: SegmentRequest):
             "exclude_case": request.exclude_case,
             "index": load().version,
         }
-    elif request.model in ("register", "lesion_change"):
+    elif request.model in ("register", "lesion_change", "place"):
         if not (request.prior_study_uid and request.prior_series_uid):
             raise HTTPException(422, f"{request.model} needs prior_study_uid and prior_series_uid")
         parameters = {"prior_series_uid": request.prior_series_uid}
@@ -338,6 +413,10 @@ def create_job(request: SegmentRequest):
             if request.point is None or len(request.point) != 3:
                 raise HTTPException(422, "lesion_change needs a 3D point")
             parameters["point"] = [round(v, 2) for v in request.point]
+        if request.model == "place":
+            if not request.points or any(len(p) != 3 for p in request.points):
+                raise HTTPException(422, "place needs 3D points")
+            parameters["points"] = [[round(v, 2) for v in p] for p in request.points]
     elif request.model == "track":
         if not request.points or not request.priors:
             raise HTTPException(422, "track needs points and priors")
@@ -348,6 +427,7 @@ def create_job(request: SegmentRequest):
         parameters = {
             "priors": sorted(p["series_uid"] for p in request.priors),
             "points": [[round(v, 2) for v in p] for p in request.points],
+            "by_hand": sorted(request.by_hand or []),
         }
     elif request.model == "totalsegmentator":
         parameters["fast"] = request.fast
@@ -372,7 +452,7 @@ def create_job(request: SegmentRequest):
         # each pair of scans is registered once and shared with the other jobs
         for prior in payload["priors"]:
             prior["registration_key"] = registration_key(request.series_uid, prior["series_uid"])
-    if request.model == "lesion_change":
+    if request.model in ("lesion_change", "place"):
         payload["registration_key"] = registration_key(
             request.series_uid, request.prior_series_uid
         )

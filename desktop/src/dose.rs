@@ -4,6 +4,14 @@ use anyhow::{Result, ensure};
 
 use crate::volume::Geometry;
 
+/// Percent of the prescribed dose, and the line's colour.
+pub const LEVELS: [(f32, [u8; 3]); 4] = [
+    (95.0, [0xff, 0x4d, 0x4d]),
+    (80.0, [0xff, 0xa5, 0x00]),
+    (50.0, [0x00, 0xff, 0x00]),
+    (30.0, [0x8b, 0x00, 0xff]),
+];
+
 #[derive(Debug, Clone)]
 pub struct Dose {
     pub geometry: Geometry,
@@ -46,6 +54,98 @@ impl Dose {
         }
         Some(gy as f32)
     }
+
+    /// the highest dose in the grid
+    pub fn highest(&self) -> f32 {
+        self.gy.iter().copied().fold(0.0, f32::max)
+    }
+
+    /// dose values at every px of a ct slice
+    pub fn on_slice(&self, ct: &Geometry, slice: usize) -> Vec<Option<f32>> {
+        let [_, rows, columns] = ct.shape;
+        let mut plane = Vec::with_capacity(rows * columns);
+
+        for row in 0..rows {
+            for column in 0..columns {
+                let point = ct.to_patient([
+                    slice as f64,
+                    row as f64,
+                    column as f64,
+                ]);
+
+                plane.push(self.at(point));
+            }
+        }
+
+        plane
+    }
+}
+
+/// Find dose contour pixels at the specified dose threshold.
+pub fn line(
+    plane: &[Option<f32>],
+    columns: usize,
+    gy: f32,
+) -> Vec<[usize; 2]> {
+    if columns == 0 {
+        return Vec::new();
+    }
+
+    let rows = plane.len() / columns;
+    let mut result = Vec::new();
+
+    for row in 0..rows {
+        for column in 0..columns {
+            let index = row * columns + column;
+
+            if !plane[index].is_some_and(|dose| dose >= gy) {
+                continue;
+            }
+
+            let neighbours = [
+                (row.checked_sub(1), Some(column)),
+                (
+                    if row + 1 < rows {
+                        Some(row + 1)
+                    } else {
+                        None
+                    },
+                    Some(column),
+                ),
+                (Some(row), column.checked_sub(1)),
+                (
+                    Some(row),
+                    if column + 1 < columns {
+                        Some(column + 1)
+                    } else {
+                        None
+                    },
+                ),
+            ];
+
+            let edge = neighbours.iter().any(|&(r, c)| {
+                match (r, c) {
+                    (Some(r), Some(c)) => plane[r * columns + c]
+                        .is_some_and(|dose| dose < gy),
+                    _ => false,
+                }
+            });
+
+            if edge {
+                result.push([row, column]);
+            }
+        }
+    }
+
+    result
+}
+
+/// Parse the prescribed dose from the input box
+pub fn prescribed(text: &str) -> Option<f32> {
+    let value = text.trim().replace(',', ".");
+    let gy: f32 = value.parse().ok()?;
+
+    (gy > 0.0 && gy <= 200.0).then_some(gy)
 }
 
 #[cfg(test)]
@@ -99,5 +199,53 @@ mod tests {
         let bytes: Vec<u8> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
         assert_eq!(Dose::from_bytes(g.clone(), &bytes).unwrap().gy[7], 7.0);
         assert!(Dose::from_bytes(g, &bytes[4..]).is_err());
+    }
+
+    #[test]
+    fn the_highest_dose() {
+        assert_eq!(upright().highest(), 14.0);
+    }
+
+    #[test]
+    fn a_ct_slice_gets_the_dose_at_its_own_pixels() {
+        // finer than the dose, and one column wider
+        let ct = Geometry { shape: [2, 3, 4], spacing: [2.0, 1.0, 1.0], ..upright().geometry };
+        let some = |gy: [f32; 3]| [Some(gy[0]), Some(gy[1]), Some(gy[2]), None];
+        assert_eq!(upright().on_slice(&ct, 0), [some([0.0, 1.0, 2.0]), some([2.0, 3.0, 4.0]), some([4.0, 5.0, 6.0])].concat());
+        assert_eq!(upright().on_slice(&ct, 1), [some([8.0, 9.0, 10.0]), some([10.0, 11.0, 12.0]), some([12.0, 13.0, 14.0])].concat());
+    }
+
+    #[test]
+    fn the_line_is_where_the_dose_falls_below() {
+        let rising = [Some(0.0), Some(1.0), Some(2.0), Some(3.0), Some(4.0)].repeat(3);
+        assert_eq!(line(&rising, 5, 2.0), [[0usize, 2], [1, 2], [2, 2]]);
+        // all of it above, or none of it
+        assert!(line(&rising, 5, 0.0).is_empty());
+        assert!(line(&rising, 5, 4.1).is_empty());
+    }
+
+    #[test]
+    fn no_line_along_the_end_of_the_grid() {
+        let cut = [None, None, Some(2.0), Some(3.0), Some(4.0)].repeat(3);
+        assert!(line(&cut, 5, 2.0).is_empty());
+    }
+
+    #[test]
+    fn a_line_goes_all_the_way_round() {
+        // a 3 x 3 square of 10 gy in the middle of a 5 x 5 slice
+        let square: Vec<_> = (0..25).map(|i| Some(if (1..4).contains(&(i / 5)) && (1..4).contains(&(i % 5)) { 10.0 } else { 0.0 })).collect();
+        let round = line(&square, 5, 5.0);
+        assert_eq!(round.len(), 8);
+        assert!(!round.contains(&[2, 2]));
+    }
+
+    #[test]
+    fn the_prescribed_dose_as_typed() {
+        for text in ["57", "57.0", " 57,0 "] {
+            assert_eq!(prescribed(text), Some(57.0));
+        }
+        for text in ["", "0", "-5", "inf", "nan", "500", "57 Gy"] {
+            assert_eq!(prescribed(text), None);
+        }
     }
 }

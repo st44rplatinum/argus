@@ -174,6 +174,27 @@ def test_the_endpoint_sends_gy_and_where_they_are(monkeypatch):
     assert gy[:, 0, 0] == pytest.approx([3, 2, 1])
 
 
+@pytest.mark.parametrize(
+    "maker, model, made_by",
+    [
+        ("Varian Medical Systems", "Eclipse", "Varian Medical Systems Eclipse"),
+        ("Βάριαν", None, "Βάριαν"),
+        ("", "Eclipse", "Eclipse"),
+        (None, None, ""),
+    ],
+)
+def test_the_endpoint_says_which_program_made_it(monkeypatch, maker, model, made_by):
+    dose = make_dose()
+    dose.SpecificCharacterSet = "ISO_IR 192"
+    if maker is not None:
+        dose.Manufacturer = maker
+    if model is not None:
+        dose.ManufacturerModelName = model
+    header = call(monkeypatch, FRAME, dose).headers["X-Dose-From"]
+    assert header.isascii()
+    assert json.loads(header) == made_by
+
+
 def test_the_endpoint_without_a_dose(monkeypatch):
     assert call(monkeypatch, FRAME).status_code == 404
 

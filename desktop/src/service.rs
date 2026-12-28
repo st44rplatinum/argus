@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::dose::Dose;
 use crate::import::Imported;
-use crate::timeline::{Outline, Spread, Track};
+use crate::timeline::{Measurement, Outline, Spread, Track};
 use crate::volume::{Geometry, Volume};
 
 const SERVICE: &str = "http://127.0.0.1:8000";
@@ -23,6 +23,18 @@ pub struct Scan {
     pub study_uid: String,
     pub series_uid: String,
     pub slices: usize,
+    /// None when the scan doesn't say
+    #[serde(default)]
+    pub thickness_mm: Option<f64>,
+    /// contrast phase, empty when not known
+    #[serde(default)]
+    pub phase: String,
+    /// None when the scan doesn't say. only axial ones can be shown
+    #[serde(default)]
+    pub axial: Option<bool>,
+    /// how the images were made: "B30f" is soft, "B70f" sharp
+    #[serde(default)]
+    pub kernel: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +79,7 @@ pub type Margins = [[f64; 6]; 2];
 pub struct Measured {
     pub long_axis_mm: f64,
     pub short_axis_mm: f64,
+    pub mean_hu: Option<f64>,
     pub outline: Option<Outline>,
     #[serde(default)]
     pub contours: Vec<Contour>,
@@ -91,16 +104,39 @@ pub fn measure(scan: &Scan, point: [f64; 3], margins_mm: Margins) -> Result<Meas
         "point": point,
         "margins_mm": margins_mm,
     });
-    let response = ureq::post(&format!("{SERVICE}/measure"))
+    let mut measured = ask("/measure", request)?;
+    measured.margins_mm = margins_mm;
+    Ok(measured)
+}
+
+/// what is inside an outline drawn on one slice, its points (row, column)
+pub fn measure_drawn(scan: &Scan, slice: usize, points: &[[f64; 2]]) -> Result<Measurement> {
+    let request = json!({
+        "study_uid": scan.study_uid,
+        "series_uid": scan.series_uid,
+        "slice": slice,
+        "points": points,
+    });
+    let found = ask("/measure-hand", request)?;
+    Ok(Measurement {
+        date: scan.study_date.clone(),
+        seen: true,
+        by_hand: true,
+        long_axis_mm: found.long_axis_mm,
+        short_axis_mm: found.short_axis_mm,
+        mean_hu: found.mean_hu,
+        outline: found.outline,
+        ..Default::default()
+    })
+}
+
+fn ask(path: &str, request: Value) -> Result<Measured> {
+    let response = ureq::post(&format!("{SERVICE}{path}"))
         .timeout(Duration::from_secs(120))
         .set("Content-Type", "application/json")
         .send_string(&request.to_string());
     match response {
-        Ok(response) => {
-            let mut measured: Measured = serde_json::from_str(&response.into_string()?)?;
-            measured.margins_mm = margins_mm;
-            Ok(measured)
-        }
+        Ok(response) => Ok(serde_json::from_str(&response.into_string()?)?),
         // the service says why: air, too faint, outside the scan
         Err(ureq::Error::Status(_, response)) => {
             let body: Value = serde_json::from_str(&response.into_string()?).unwrap_or_default();
@@ -160,8 +196,32 @@ pub fn register(current: &Scan, prior: &Scan, stage: impl FnMut(&str)) -> Result
     Ok(result["registered_series_uid"].as_str().context("no aligned series in the result")?.to_string())
 }
 
+/// Where a lesion marked on an earlier scan is on the current one.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Place {
+    pub point: [f64; 3],
+    /// whether the same kind of lesion was measured there
+    pub found: bool,
+}
+
+/// Find lesions marked on `earlier` (points in it, mm) on the current scan.
+pub fn place(current: &Scan, earlier: &Scan, points: &[[f64; 3]]) -> Result<Vec<Place>> {
+    let request = json!({
+        "model": "place",
+        "study_uid": current.study_uid,
+        "series_uid": current.series_uid,
+        "prior_study_uid": earlier.study_uid,
+        "prior_series_uid": earlier.series_uid,
+        "points": points,
+    });
+    let mut result = run_job(request, |_| {})?;
+    Ok(serde_json::from_value(result["places"].take())?)
+}
+
 /// Follow lesions (points in the current scan, mm) through every earlier scan.
-pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl FnMut(&str)) -> Result<Track> {
+/// `by_hand` says which of them are drawn by hand on the current one: argus
+/// not being able to measure those doesn't stop the others.
+pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], by_hand: &[usize], stage: impl FnMut(&str)) -> Result<Track> {
     let priors: Vec<Value> = priors
         .iter()
         .map(|p| json!({"study_uid": p.study_uid, "series_uid": p.series_uid, "date": p.study_date}))
@@ -172,13 +232,15 @@ pub fn track(current: &Scan, priors: &[Scan], points: &[[f64; 3]], stage: impl F
         "series_uid": current.series_uid,
         "study_date": current.study_date,
         "points": points,
+        "by_hand": by_hand,
         "priors": priors,
     });
     Ok(serde_json::from_value(run_job(request, stage)?)?)
 }
 
 /// The plan's dose for a scan. None when its study has none, which is normal.
-pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<Dose>> {
+/// with it, the program that wrote the file, empty when it doesn't say.
+pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<(Dose, String)>> {
     let response = get("/dose").query("study_uid", study_uid).query("series_uid", series_uid).call();
     let response = match response {
         Ok(response) => response,
@@ -193,8 +255,9 @@ pub fn dose(study_uid: &str, series_uid: &str) -> Result<Option<Dose>> {
 
     let header = response.header("X-Geometry").context("no geometry")?;
     let geometry: Geometry = serde_json::from_str(header)?;
+    let from: String = response.header("X-Dose-From").and_then(|name| serde_json::from_str(name).ok()).unwrap_or_default();
 
     let mut bytes = Vec::new();
     response.into_reader().read_to_end(&mut bytes)?;
-    Ok(Some(Dose::from_bytes(geometry, &bytes)?))
+    Ok(Some((Dose::from_bytes(geometry, &bytes)?, from)))
 }

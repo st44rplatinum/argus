@@ -43,6 +43,38 @@ def test_a_seed_near_the_edge_still_measures_the_whole_lesion():
     assert measured["volume_mm3"] == pytest.approx(truth, rel=0.08)
 
 
+def test_the_average_hu_leaves_out_the_blurred_rim():
+    from app.tasks.track import _measure, _row
+
+    # with the rim it would read about -6
+    row = _row("20240101", _measure(liver_with_lesion(1.0)[0], (20.0, 20.0, 20.0)))
+    assert row["mean_hu"] == pytest.approx(-10, abs=1)
+    json.dumps(row)
+
+
+def test_a_small_lesion_still_has_an_average_hu():
+    # 6 mm across, so the outer 2 mm are nearly all of it
+    z, y, x = np.indices((40, 40, 40))
+    small = (z - 20) ** 2 + (y - 20) ** 2 + (x - 20) ** 2 <= 9
+    image = sitk.GetImageFromArray(np.where(small, -10.0, 30.0).astype(np.float32))
+    assert measure_lesion(image, (20.0, 20.0, 20.0))["mean_hu"] == pytest.approx(-10, abs=1)
+
+
+def test_the_average_hu_leaves_out_half_filled_end_slices():
+    # 5 mm slices: the lesion ends inside the first and the last one it is on
+    y, x = np.indices((60, 60))
+    disc = (y - 30) ** 2 + (x - 30) ** 2 <= 100
+    array = np.full((13, 60, 60), 30.0, np.float32)
+    array[4:9, disc] = -10.0
+    array[[4, 8]] = np.where(disc, 5.0, 30.0)
+    image = sitk.GetImageFromArray(array)
+    image.SetSpacing((1.0, 1.0, 5.0))
+    measured = measure_lesion(image, (30.0, 30.0, 30.0))
+    # all five slices are in its size
+    assert measured["volume_mm3"] == pytest.approx(disc.sum() * 25, rel=0.2)
+    assert measured["mean_hu"] == pytest.approx(-10, abs=0.5)
+
+
 def scene():
     """Liver at 30 HU with a dark lesion (-10), a bright one (70) and a block of fat (-100)."""
     z, y, x = np.indices((40, 80, 80))
@@ -274,3 +306,197 @@ def test_a_cropped_box_measures_as_the_whole_scan():
     assert got["volume_mm3"] == pytest.approx(expected["volume_mm3"])
     assert got["outline"] == expected["outline"]
     assert got["contours"] == expected["contours"]
+
+
+MIDDLE = (70.0, 70.0, 70.0)
+
+
+def ball(across, size=140):
+    """Where a ball this many mm across is, in the middle of a cube of 1 mm voxels."""
+    z, y, x = (axis - size // 2 for axis in np.ogrid[:size, :size, :size])
+    return z**2 + y**2 + x**2 <= (across / 2) ** 2
+
+
+def big_lesion(across, noise_hu=0.0):
+    """Liver at 30 HU with a dark lesion (-10) in the middle."""
+    noise = np.random.default_rng(0).normal(0, noise_hu, (140, 140, 140)) if noise_hu else 0.0
+    return sitk.GetImageFromArray((np.where(ball(across), -10.0, 30.0) + noise).astype(np.float32))
+
+
+@pytest.mark.parametrize("across, noise_hu, off_mm", [(45, 0, 0), (60, 0, 0), (50, 20, 0), (50, 20, 15), (110, 20, 0)])
+def test_a_lesion_too_big_for_the_usual_box(across, noise_hu, off_mm):
+    # the box is 41 mm, so most or all of it is lesion here
+    measured = measure_lesion(big_lesion(across, noise_hu), (70.0 + off_mm, 70.0, 70.0))
+    assert measured["long_axis_mm"] == pytest.approx(across, rel=0.06)
+    assert measured["contrast_hu"] == pytest.approx(-40, abs=5)
+    assert measured["unclear"] is False
+    json.dumps(measured)
+
+
+def faint_lesion(across, noise_hu, seed):
+    """Liver at 60 HU with a lesion of 30 HU, in coarse noise as in a real scan."""
+    from scipy import ndimage
+
+    noise = ndimage.gaussian_filter(np.random.default_rng(seed).normal(size=(140, 140, 140)), 1.5)
+    return sitk.GetImageFromArray((np.where(ball(across), 30.0, 60.0) + noise * noise_hu / noise.std()).astype(np.float32))
+
+
+@pytest.mark.parametrize("across, noise_hu, tries, least", [(45, 14, 8, 0), (70, 11, 4, 2)])
+def test_a_faint_big_lesion_is_right_or_says_it_is_unclear(across, noise_hu, tries, least):
+    found = [measure_lesion(faint_lesion(across, noise_hu, seed), MIDDLE) for seed in range(tries)]
+    clear = [m["long_axis_mm"] for m in found if not m["unclear"]]
+    assert clear == pytest.approx([across] * len(clear), rel=0.13)
+    # not by calling everything unclear
+    assert len(clear) >= least
+
+def test_coarse_noise_is_measured_in_full():
+    from app.tasks.lesion_change import _noise
+
+    # pixels 4 mm apart still share some of it, which read 10% too low
+    noise = sitk.GetArrayFromImage(faint_lesion(0, 14, 0))
+    assert _noise(noise, 1.0) == pytest.approx(noise.std(), rel=0.05)
+
+
+def test_a_big_lesion_between_liver_and_fat():
+    array = np.full((140, 140, 140), 60.0, np.float32)
+    array[:, 70:, :] = -100.0
+    array[ball(50)] = 0.0
+    measured = measure_lesion(sitk.GetImageFromArray(array), MIDDLE)
+    assert measured["long_axis_mm"] == pytest.approx(50, rel=0.06)
+
+
+def test_tracking_finds_a_lesion_that_used_to_be_bigger():
+    now = measure_lesion(big_lesion(30), MIDDLE)
+    before = measure_lesion(big_lesion(60), (76.0, 70.0, 70.0), like=now["contrast_hu"], around_hu=now["around_hu"])
+    assert before["long_axis_mm"] == pytest.approx(60, rel=0.06)
+
+
+def test_tracking_does_not_take_a_whole_organ_for_the_lesion():
+    from app.tasks.lesion_change import NotSeen
+
+    # a new bright lesion in a kidney: the earlier kidney in its fat has a like contrast
+    kidney = sitk.GetImageFromArray(np.where(ball(60), 40.0, -100.0).astype(np.float32))
+    with pytest.raises(NotSeen):
+        measure_lesion(kidney, MIDDLE, like=60.0, around_hu=40.0)
+
+
+def test_a_lesion_that_runs_into_a_wall_is_unclear():
+    from app.tasks.track import _measure
+
+    # a 20 mm node in fat, against muscle of its own HU
+    array = np.where(ball(20, 80), 40.0, -100.0).astype(np.float32)
+    array[:, 48:, :] = 40.0
+    assert _measure(sitk.GetImageFromArray(array), (40.0, 40.0, 40.0))["spread"]["unclear"] is True
+    assert _measure(liver_with_lesion()[0], (20.0, 20.0, 20.0))["spread"]["unclear"] is False
+
+@pytest.mark.parametrize("across", [50, 60, 70])
+def test_what_is_beyond_the_liver_is_not_noise(across):
+    # 12 mm of liver around the lesion, then stripes of fat and soft tissue
+    stripes = np.where((np.arange(140) // 10) % 2, -100.0, 40.0)[None, None, :]
+    array = np.where(ball(across + 24), 100.0, np.broadcast_to(stripes, (140, 140, 140)))
+    array = np.where(ball(across), 40.0, array) + np.random.default_rng(0).normal(0, 8, array.shape)
+    measured = measure_lesion(sitk.GetImageFromArray(array.astype(np.float32)), MIDDLE)
+    assert measured["long_axis_mm"] == pytest.approx(across, rel=0.06)
+    assert measured["unclear"] is False
+
+
+def in_the_lung(part):
+    noise = np.random.default_rng(0).normal(0, 20, (140, 140, 140))
+    return sitk.GetImageFromArray((np.where(part, 40.0, -850.0) + noise).astype(np.float32))
+
+
+def vessel(across, start, end):
+    """Where a vessel this many mm across is, running through the middle from x = start to end."""
+    z, y, x = np.indices((140, 140, 140)) - 70
+    return (z**2 + y**2 <= (across / 2) ** 2) & (x >= start) & (x <= end)
+
+
+@pytest.mark.parametrize("start, end", [(0, 70), (-70, 70)])
+def test_a_thick_vessel_is_left_out_of_the_size(start, end):
+    measured = measure_lesion(in_the_lung(ball(25) | vessel(10, start, end)), MIDDLE)
+    assert measured["long_axis_mm"] == pytest.approx(25, rel=0.12)
+    assert measured["unclear"] is False
+
+
+@pytest.mark.parametrize("across, vessel_mm", [(36, 10), (36, 16), (50, 14)])
+def test_a_thicker_vessel_is_left_out_or_it_is_unclear(across, vessel_mm):
+    measured = measure_lesion(in_the_lung(ball(across) | vessel(vessel_mm, 0, 48)), MIDDLE)
+    assert measured["unclear"] or measured["long_axis_mm"] == pytest.approx(across, rel=0.12)
+
+
+def test_long_and_lobed_lesions_are_not_vessels():
+    z, y, x = np.indices((140, 140, 140)) - 70
+    long = (z / 10) ** 2 + (y / 10) ** 2 + (x / 30) ** 2 <= 1
+    lobes = ball(40) | (z**2 + y**2 + (x - 25) ** 2 <= 12.5**2)
+    for part, across in ((long, 60), (lobes, 57.5)):
+        measured = measure_lesion(in_the_lung(part), MIDDLE)
+        assert measured["long_axis_mm"] == pytest.approx(across, rel=0.06)
+        assert measured["unclear"] is False
+
+
+def egg(z_mm, y_mm, x_mm):
+    """Where an egg this big is, in the middle."""
+    z, y, x = np.indices((140, 140, 140)) - 70
+    return (z / z_mm) ** 2 + (y / y_mm) ** 2 + (x / x_mm) ** 2 <= 0.25
+
+
+def blurry(part, lesion_hu, around_hu, slice_mm):
+    """A scan blurred by 1 mm, its slices this thick, and MIDDLE still in the middle."""
+    from scipy import ndimage
+
+    array = ndimage.gaussian_filter(np.where(part, lesion_hu, around_hu).astype(float), 1.0)
+    array += np.random.default_rng(0).normal(0, 10, array.shape)
+    count = 140 // slice_mm
+    array = array[: count * slice_mm].reshape(count, slice_mm, 140, 140).mean(axis=1)
+    image = sitk.GetImageFromArray(array.astype(np.float32))
+    image.SetSpacing((1.0, 1.0, float(slice_mm)))
+    image.SetOrigin((0.0, 0.0, (slice_mm - 1) / 2))
+    return image
+
+
+@pytest.mark.parametrize("lesion_hu, around_hu", [(40.0, -850.0), (0.0, 100.0)])
+@pytest.mark.parametrize("size, slice_mm", [
+    ((20, 30, 38), 3), ((20, 20, 60), 3), ((18, 50, 50), 3), ((20, 30, 38), 5), ((20, 20, 60), 5)])
+def test_a_blurry_lesion_on_thick_slices_is_not_too_small(size, slice_mm, lesion_hu, around_hu):
+    image = blurry(egg(*size), lesion_hu, around_hu, slice_mm)
+    # wherever the click is
+    for off_mm in (0.0, 5.0):
+        measured = measure_lesion(image, (70.0, 70.0 + off_mm, 70.0))
+        assert measured["long_axis_mm"] == pytest.approx(max(size), rel=0.06)
+        assert measured["unclear"] is False
+
+
+@pytest.mark.parametrize("slice_mm", [1, 3])
+def test_a_blurry_lesion_does_not_take_in_the_one_next_to_it(slice_mm):
+    # 1 mm of lung in between, less than the blur
+    z, y, x = np.indices((140, 140, 140)) - 70
+    other = z**2 + y**2 + (x - 28) ** 2 <= 15**2
+    measured = measure_lesion(blurry(ball(24) | other, 40.0, -850.0, slice_mm), MIDDLE)
+    assert measured["long_axis_mm"] == pytest.approx(24, rel=0.07)
+
+
+def on_the_chest_wall(across, off_mm, vessel=False):
+    """A lung tumour with its centre off_mm from a 25 mm chest wall, air outside it, and that centre."""
+    z, y, x = np.indices((140, 140, 140))
+    array = np.where(x >= 115, -1000.0, np.where(x >= 90, 50.0, -850.0))
+    if vessel:
+        array[((z - 70) ** 2 + (y - 75) ** 2 <= 25) & (x > 40) & (x < 82)] = 40.0
+    array[((z - 70) ** 2 + (y - 70) ** 2 + (x - 90 + off_mm) ** 2 <= across**2 / 4) & (x < 90)] = 40.0
+    array += np.random.default_rng(0).normal(0, 10, array.shape)
+    return sitk.GetImageFromArray(array.astype(np.float32)), (90.0 - off_mm, 70.0, 70.0)
+
+
+@pytest.mark.parametrize("across, off_mm", [(15, 5), (25, 8), (40, 12)])
+def test_a_tumour_on_the_chest_wall_is_measured_without_the_wall(across, off_mm):
+    measured = measure_lesion(*on_the_chest_wall(across, off_mm))
+    assert measured["long_axis_mm"] == pytest.approx(across, rel=0.1)
+    assert measured["unclear"] is False
+
+
+def test_a_big_vessel_running_into_it_is_unclear():
+    assert measure_lesion(*on_the_chest_wall(25, 8, vessel=True))["unclear"] is True
+
+
+def test_the_plain_chest_wall_is_not_a_tumour():
+    image, _ = on_the_chest_wall(0, -60)
+    assert measure_lesion(image, (88.0, 70.0, 70.0))["unclear"] is True
